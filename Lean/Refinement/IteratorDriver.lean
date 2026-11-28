@@ -2,6 +2,18 @@ import Shells.Components
 import Derived.IteratorStateMachine
 import Primitives.IteratorStateMachine.Theorems
 
+/-!
+# Generic Iterator Shell Refinement
+
+In this file, we prove generically that any `IteratorShell.nextBody` evaluated by `Swift.Interpreter` refines `Primitives.callNext` from `Primitives.IteratorStateMachine.Driver`.
+The proof handles both sequences that pull from an upstream iterator and source sequences that have no upstream iterator.
+
+Main laws:
+- `iterate_refines_drive`: the Swift `while true` loop matches `Primitives.drive` iteration by iteration when each loop step refines one transition action.
+- `next_refines_callNext_with_upstream` and `next_refines_callNext_without_upstream`: whenever `callNext` completes within `pullLimit`, `IteratorShell.nextBody` completes with the same encoded element, `nil`, or thrown error and updates `self.state` and the upstream iterator identically.
+- `next_refines_callNext_within_budget_with_upstream` and `next_refines_callNext_within_budget_without_upstream`: combine a `PullsAtMost` budget theorem with the refinement theorem so `next(isolation:)` never exceeds the pull limit.
+-/
+
 open Swift Transpiler Primitives Shells
 
 set_option linter.unusedSimpArgs false
@@ -11,6 +23,9 @@ namespace Refinement
 variable {State UpstreamElement Output Failure UpstreamFailure : Type}
   [Encode State] [Encode UpstreamElement] [Encode Output] [Encode Failure] [Encode UpstreamFailure]
 
+/--
+The refinement proof calls `encodeIterator` to lift a Lean `AsyncIterator` script into an `AsyncIterator Value Value` stored in `Machine.iterators`.
+-/
 def encodeIterator (upstream : AsyncIterator UpstreamElement UpstreamFailure) : AsyncIterator Value Value where
   script index :=
     match upstream.script index with
@@ -18,37 +33,58 @@ def encodeIterator (upstream : AsyncIterator UpstreamElement UpstreamFailure) : 
     | .finished => .finished
     | .failure error => .failure (encode error)
 
+/--
+The refinement proof uses `finishedUpstream` as the dummy always-finished upstream iterator for source shells whose `shell.upstream` is `none`.
+-/
 def finishedUpstream : AsyncIterator UpstreamElement UpstreamFailure where
   script _ := .finished
 
+/--
+The refinement proof uses `iteratorSelf` to build the `self` struct `.record` for `Iterator`, with `"state"` and (when present) the upstream iterator handle.
+-/
 def iteratorSelf (shell : IteratorShell) (state : State) (identifier : Nat) : Value :=
   .record (("state", encode state) ::
     match shell.upstream with
     | none => []
     | some upstream => [(upstream.name, .iterator identifier)])
 
+/--
+The refinement proof calls `iteratorsWith` to install `encodeIterator upstream` at `identifier` when `shell.upstream` is `some _`, or keep `machine.iterators` unchanged when `none`.
+-/
 def iteratorsWith (shell : IteratorShell) (machine : Machine) (identifier : Nat)
     (upstream : AsyncIterator UpstreamElement UpstreamFailure) : Nat → AsyncIterator Value Value :=
   match shell.upstream with
   | none => machine.iterators
   | some _ => fun other => if other = identifier then encodeIterator upstream else machine.iterators other
 
+/--
+The refinement proof uses `nextMachine` to construct the `Machine` on entry to `Iterator.next(isolation:)` with `actor` and `self` bound.
+-/
 def nextMachine (shell : IteratorShell) (machine : Machine) (actor : Value) (state : State) (identifier : Nat)
     (upstream : AsyncIterator UpstreamElement UpstreamFailure) : Machine :=
   { machine with
     locals := [("actor", actor), ("self", iteratorSelf shell state identifier)]
     iterators := iteratorsWith shell machine identifier upstream }
 
+/--
+The refinement proof uses `loopMachine` to construct the `Machine` at the top of each `while true` iteration with `event`, `actor`, and `self` bound.
+-/
 def loopMachine (shell : IteratorShell) (machine : Machine) (actor event : Value) (state : State)
     (identifier : Nat) (upstream : AsyncIterator UpstreamElement UpstreamFailure) : Machine :=
   { machine with
     locals := [("event", event), ("actor", actor), ("self", iteratorSelf shell state identifier)]
     iterators := iteratorsWith shell machine identifier upstream }
 
+/--
+The refinement proof defines `loopStep` as the exact one-iteration step function that `execStmt` passes to `iterate` for `while true`.
+-/
 def loopStep (program : Program) (body : List Stmt) (machine : Machine) : Evaluation Flow :=
   andThen (evalCondition program (.expression (.literal (.boolean true))) machine) fun holds inner =>
     if holds then withScope machine (execLines program body inner) else (.completed .broke, inner)
 
+/--
+The refinement proof uses `LoopRefines` to state that an `Evaluation Flow` from `iterate` matches the Lean `IterationStep`, next `state`, and next `upstream`.
+-/
 def LoopRefines (shell : IteratorShell) (machine : Machine) (actor : Value) (identifier : Nat) :
     IterationStep Output (CallFailure Failure UpstreamFailure) → State →
       AsyncIterator UpstreamElement UpstreamFailure → Evaluation Flow → Prop
@@ -62,6 +98,9 @@ def LoopRefines (shell : IteratorShell) (machine : Machine) (actor : Value) (ide
   | .failure (.upstream error), state, upstream, evaluation =>
     ∃ event, evaluation = (.thrown (encode error), loopMachine shell machine actor event state identifier upstream)
 
+/--
+The refinement proof uses `NextRefines` to state that the final `Evaluation Value` of `nextBody` returns `encode output`, `Value.none`, or `.thrown (encode error)` with matching updated state and upstream iterator.
+-/
 def NextRefines (shell : IteratorShell) (machine : Machine) (actor : Value) (identifier : Nat) :
     IterationStep Output (CallFailure Failure UpstreamFailure) → State →
       AsyncIterator UpstreamElement UpstreamFailure → Evaluation Value → Prop
@@ -75,36 +114,63 @@ def NextRefines (shell : IteratorShell) (machine : Machine) (actor : Value) (ide
     ∃ event, evaluation = (.thrown (encode error), loopMachine shell machine actor event state identifier upstream)
 
 omit [Encode State] [Encode UpstreamElement] [Encode Output] [Encode Failure] [Encode UpstreamFailure] in
+/--
+We unfold `encode (first, second)` to `.tuple [encode first, encode second]` for symbolic execution.
+-/
 theorem encode_pair {First Second : Type} [Encode First] [Encode Second] (first : First) (second : Second) :
     encode (first, second) = .tuple [encode first, encode second] := rfl
 
 omit [Encode State] [Encode UpstreamElement] [Encode UpstreamFailure] in
+/--
+We unfold `encode (IteratorAction.emit output)` for symbolic execution of `IteratorShell.cases`.
+-/
 theorem encode_emit (output : Output) :
     encode (IteratorAction.emit output : IteratorAction Output Failure) = .enumCase "emit" [encode output] := rfl
 
 omit [Encode State] [Encode UpstreamElement] [Encode UpstreamFailure] in
+/--
+We unfold `encode IteratorAction.finish` for symbolic execution of `IteratorShell.cases`.
+-/
 theorem encode_finish :
     encode (IteratorAction.finish : IteratorAction Output Failure) = .enumCase "finish" [] := rfl
 
 omit [Encode State] [Encode UpstreamElement] [Encode UpstreamFailure] in
+/--
+We unfold `encode (IteratorAction.fail error)` for symbolic execution of `IteratorShell.cases`.
+-/
 theorem encode_fail (error : Failure) :
     encode (IteratorAction.fail error : IteratorAction Output Failure) = .enumCase "fail" [encode error] := rfl
 
 omit [Encode State] [Encode UpstreamElement] [Encode UpstreamFailure] in
+/--
+We unfold `encode IteratorAction.pull` for symbolic execution of `IteratorShell.cases`.
+-/
 theorem encode_pull :
     encode (IteratorAction.pull : IteratorAction Output Failure) = .enumCase "pull" [] := rfl
 
 omit [Encode State] [Encode Output] [Encode Failure] [Encode UpstreamFailure] in
+/--
+We unfold `encode IteratorEvent.next` to `.enumCase "next" []` for symbolic execution.
+-/
 theorem encode_next : encode (IteratorEvent.next : IteratorEvent UpstreamElement) = .enumCase "next" [] := rfl
 
 omit [Encode State] [Encode Output] [Encode Failure] [Encode UpstreamFailure] in
+/--
+We unfold `encode (IteratorEvent.pulled (some element))` for symbolic execution.
+-/
 theorem encode_pulled_some (element : UpstreamElement) :
     encode (IteratorEvent.pulled (some element)) = .enumCase "pulled" [Value.some (encode element)] := rfl
 
 omit [Encode State] [Encode Output] [Encode Failure] [Encode UpstreamFailure] in
+/--
+We unfold `encode (IteratorEvent.pulled none)` for symbolic execution.
+-/
 theorem encode_pulled_none :
     encode (IteratorEvent.pulled none : IteratorEvent UpstreamElement) = .enumCase "pulled" [Value.none] := rfl
 
+/--
+The proof file defines `interpret_loop` to unfold one iteration of `IteratorShell.loopBody` under `Swift.Interpreter`.
+-/
 syntax "interpret_loop " "[" Lean.Parser.Tactic.simpArg,* "]" : tactic
 
 macro_rules
@@ -118,6 +184,9 @@ macro_rules
         caseLines, Machine.bindAll, List.lookup, IteratorShell.pulled, invokeMethod, callMethod,
         advanceIterator, AsyncIterator.next, encodeIterator, labeled, nilLiteral, $extra,*])
 
+/--
+We prove that `tryIf` does not change `evalExpr` because `.tryOperator .propagate` propagates outcomes transparently.
+-/
 theorem evalExpr_tryIf (program : Program) (throwing : Bool) (expression : Expr) (machine : Machine) :
     evalExpr program (tryIf throwing expression) machine = evalExpr program expression machine := by
   cases throwing with
@@ -125,6 +194,9 @@ theorem evalExpr_tryIf (program : Program) (throwing : Bool) (expression : Expr)
   | true =>
     simp only [tryIf, ite_true, evalExpr]
 
+/--
+We prove that dispatching `.enumCase "pull" []` against `shell.cases` always reaches the `.pull` assignment branch regardless of `shell.emits` and `shell.fails`.
+-/
 theorem execCases_pull (shell : IteratorShell) (program : Program) (machine : Machine) :
     execCases program (.enumCase "pull" []) shell.cases machine =
       execLines program [.assignment "event" (call (.implicitMember "pulled") [shell.pulled])] machine := by
@@ -137,6 +209,9 @@ variable (shell : IteratorShell) (coreName : String) (coreArguments : List Ty)
   (transition : Transition State UpstreamElement Output Failure) (denotation : List Value → Outcome Value)
   (program : Program) (machine : Machine) (actor : Value) (identifier : Nat)
 
+/--
+We prove that when `transition` returns `.emit output` and `shell.emits = true`, one `loopStep` updates `self.state` and returns `encode output`.
+-/
 theorem loopStep_of_emit (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -147,6 +222,9 @@ theorem loopStep_of_emit (coreIsNamed : shell.core = .named coreName coreArgumen
         loopMachine shell machine actor (encode event) nextState identifier upstream) := by
   interpret_loop [IteratorShell.cases, coreIsNamed, emits, lookup, validated, action]
 
+/--
+We prove that when `transition` returns `.finish`, one `loopStep` updates `self.state` and returns `Value.none` (`nil`).
+-/
 theorem loopStep_of_finish (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -156,6 +234,9 @@ theorem loopStep_of_finish (coreIsNamed : shell.core = .named coreName coreArgum
       (.completed (.returned .none), loopMachine shell machine actor (encode event) nextState identifier upstream) := by
   cases emits : shell.emits <;> interpret_loop [IteratorShell.cases, coreIsNamed, emits, lookup, validated, action]
 
+/--
+We prove that when `transition` returns `.fail error` and `shell.fails = true`, one `loopStep` updates `self.state` and throws `encode error`.
+-/
 theorem loopStep_of_fail (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -165,6 +246,9 @@ theorem loopStep_of_fail (coreIsNamed : shell.core = .named coreName coreArgumen
       (.thrown (encode error), loopMachine shell machine actor (encode event) nextState identifier upstream) := by
   cases emits : shell.emits <;> interpret_loop [IteratorShell.cases, coreIsNamed, emits, fails, lookup, validated, action]
 
+/--
+We prove that for a shell with no upstream (`shell.upstream = none`), a `.pull` action updates `self.state`, sets `event` to `.pulled none`, and continues the loop.
+-/
 theorem loopStep_of_pull_without_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -176,6 +260,10 @@ theorem loopStep_of_pull_without_upstream (coreIsNamed : shell.core = .named cor
           identifier upstream) := by
   interpret_loop [coreIsNamed, execCases_pull, lookup, validated, action, absent]
 
+/--
+We prove that for a shell with a distinct upstream property name, a `.pull` action advances the upstream iterator.
+The loop then feeds `.pulled` back into `event` or throws the upstream error.
+-/
 theorem loopStep_of_pull_with_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -215,6 +303,12 @@ variable (shell : IteratorShell) (transition : Transition State UpstreamElement 
   (actor : Value) (identifier : Nat) (step : Machine → Evaluation Flow)
   (Admissible : AsyncIterator UpstreamElement UpstreamFailure → Prop)
 
+/--
+We prove by induction on `remaining` that `iterate (remaining + 1) step` satisfies `LoopRefines` whenever `Primitives.drive` completes within `remaining` pulls.
+
+For a Swift engineer, this lemma lifts single-step correctness of `loopBody` into full multi-pull loop equivalence.
+The lemma assumes each of the four action branches (`emit`, `finish`, `fail`, `pull`) refines the corresponding `drive` case on `Admissible` upstream iterators.
+-/
 theorem iterate_refines_drive
     (admissibleNext : ∀ upstream, Admissible upstream → Admissible upstream.next.2)
     (stepOfEmit : ∀ state nextState upstream event output, Admissible upstream →
@@ -315,11 +409,17 @@ theorem iterate_refines_drive
 
 end Loop
 
+/--
+The refinement proof uses `leaveLoop` to match the empty tail `execLines program []` that follows the `while` statement inside `IteratorShell.nextBody`.
+-/
 def leaveLoop (program : Program) (evaluation : Evaluation Flow) : Evaluation Flow :=
   match evaluation with
   | (.completed .next, machine) => execLines program [] machine
   | other => other
 
+/--
+We unfold `runBody` on `shell.nextBody` directly to `finishBody (leaveLoop ... (iterate ...))` starting from `IteratorEvent.next`.
+-/
 theorem runBody_nextBody (shell : IteratorShell) (program : Program) (machine : Machine) (actor : Value) (state : State)
     (identifier : Nat) (upstream : AsyncIterator UpstreamElement UpstreamFailure) :
     runBody program (.lines shell.nextBody) (nextMachine shell machine actor state identifier upstream) =
@@ -327,6 +427,9 @@ theorem runBody_nextBody (shell : IteratorShell) (program : Program) (machine : 
         (loopMachine shell machine actor (encode (IteratorEvent.next : IteratorEvent UpstreamElement)) state
           identifier upstream))) := rfl
 
+/--
+We prove that `finishBody (leaveLoop program evaluation)` turns a `LoopRefines` result into the matching `NextRefines` result.
+-/
 theorem finishBody_of_loopRefines (shell : IteratorShell) (program : Program) (machine : Machine) (actor : Value)
     (identifier : Nat) (result : IterationStep Output (CallFailure Failure UpstreamFailure)) (state : State)
     (upstream : AsyncIterator UpstreamElement UpstreamFailure) (evaluation : Evaluation Flow)
@@ -350,6 +453,13 @@ variable (shell : IteratorShell) (coreName : String) (coreArguments : List Ty)
   (transition : Transition State UpstreamElement Output Failure) (denotation : List Value → Outcome Value)
   (program : Program) (machine : Machine) (actor : Value) (identifier : Nat)
 
+/--
+We prove that `IteratorShell.nextBody` with an upstream iterator refines `Primitives.callNext` when `callNext` completes within `pullLimit`.
+
+For a Swift engineer, this theorem guarantees that one call to `next(isolation:)` emits, finishes, or throws identically to the Lean iterator driver.
+The call also leaves `state` and `upstream` in the exact modeled states.
+The theorem assumes `Swift.Interpreter` semantics, a validated `transition`, `program.loopLimit = pullLimit + 1`, `shell.emits`/`shell.fails` matching reachable actions, and an upstream property name distinct from local variables.
+-/
 theorem next_refines_callNext_with_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -380,6 +490,12 @@ theorem next_refines_callNext_with_upstream (coreIsNamed : shell.core = .named c
       machine actor identifier coreIsNamed validated lookup property present distinct _ _ _ _ action)
     pullLimit 0 .next state upstream result finalState finalUpstream pulls trivial completed
 
+/--
+We prove that `IteratorShell.nextBody` for a source shell (`shell.upstream = none`) refines `Primitives.callNext` against `finishedUpstream`.
+
+For a Swift engineer, this theorem guarantees that a source sequence's `next(isolation:)` emits, finishes, or throws identically to the Lean driver with no upstream iterator.
+The theorem assumes `Swift.Interpreter` semantics, a validated `transition`, `program.loopLimit = pullLimit + 1`, and `shell.emits`/`shell.fails` covering every reachable action.
+-/
 theorem next_refines_callNext_without_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -416,6 +532,12 @@ theorem next_refines_callNext_without_upstream (coreIsNamed : shell.core = .name
         identifier coreIsNamed validated lookup absent _ _ _ _ action, finished 0, independent _ _ upstream.next.2])
     pullLimit 0 .next state finishedUpstream result finalState finalUpstream pulls (fun _ => rfl) completed
 
+/--
+We prove that if a state machine obeys `PullsAtMost transition budget .next state`, then `next(isolation:)` with an upstream iterator always completes and refines `callNext` for any `program.loopLimit ≥ budget + 1`.
+
+For a Swift engineer, this theorem guarantees both termination within `budget` pulls and exact functional equivalence to the Lean model for every upstream script.
+The theorem assumes `Swift.Interpreter` semantics, a validated `transition`, `PullsAtMost`, `budget + 1 ≤ program.loopLimit`, and well-formed shell configuration.
+-/
 theorem next_refines_callNext_within_budget_with_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)
@@ -441,6 +563,12 @@ theorem next_refines_callNext_within_budget_with_upstream (coreIsNamed : shell.c
       identifier coreIsNamed validated lookup handlesEmit handlesFail property present distinct
       (program.loopLimit - 1) (by omega) state upstream result finalState finalUpstream pulls completed⟩
 
+/--
+We prove that if a source state machine obeys `PullsAtMost transition budget .next state`, then `next(isolation:)` with no upstream always completes and refines `callNext` for any `program.loopLimit ≥ budget + 1`.
+
+For a Swift engineer, this theorem guarantees bounded termination and exact agreement with the Lean model without an upstream sequence.
+The theorem assumes `Swift.Interpreter` semantics, a validated `transition`, `PullsAtMost`, and `budget + 1 ≤ program.loopLimit`.
+-/
 theorem next_refines_callNext_within_budget_without_upstream (coreIsNamed : shell.core = .named coreName coreArguments)
     (validated : ∀ state event, denotation [encode state, encode event] = .completed (encode (transition state event)))
     (lookup : program.functions.lookup (coreName ++ "." ++ "transition") = some denotation)

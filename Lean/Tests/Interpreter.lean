@@ -1,38 +1,80 @@
 import Tests.Framework
 import Swift.Shorthand
 
+/-!
+# Swift Interpreter Unit Tests
+
+In this file, we define unit tests that exercise every branch of `Swift.Interpreter`.
+The tests cover places, heap allocation, implicit `self` lookup, `withLock`, array and iterator methods, raw resumptions, `filter`, and `removeAll`.
+They also cover pattern matching, loops, `guard`, `switch`, `try`/`try!`, traps, throws, and `.stuck` error paths.
+
+Main definitions:
+- Fixture helpers (`outcomeOf`, `boxProgram`, `iteratorMachine`, `counterLock`, `methodProgram`, and related builders): construct concise interpreter test states.
+- `Tests.Interpreter.tests`: full list of interpreter tests included in `Tests.all`.
+-/
+
 open Primitives Swift
 
 namespace Tests.Interpreter
 
+/--
+The test suite uses `integer` as shorthand for a Swift integer literal expression.
+-/
 def integer (value : Nat) : Expr :=
   .literal (.integer value)
 
+/--
+The test suite uses `text` as shorthand for a Swift string literal expression.
+-/
 def text (value : String) : Expr :=
   .literal (.string value)
 
+/--
+The test suite uses `boolean` as shorthand for a Swift Boolean literal expression.
+-/
 def boolean (value : Bool) : Expr :=
   .literal (.boolean value)
 
+/--
+The test suite calls `outcomeOf` to run a list of statements with `runBody` and return only the `Outcome Value`.
+-/
 def outcomeOf (statements : List Stmt) (program : Program := {}) (machine : Machine := {}) : Outcome Value :=
   (runBody program (.lines statements) machine).1
 
+/--
+The test suite uses `boxProgram` as a fixture defining one heap-allocated class `"Box"` with field `value = 1`.
+-/
 def boxProgram : Program :=
   { classes := [("Box", .record [("value", .integer 1)])] }
 
+/--
+The test suite calls `withLocals` to construct a fresh `Machine` initialized with `locals`.
+-/
 def withLocals (locals : List (String × Value)) : Machine :=
   { locals := locals }
 
+/--
+The test suite uses `failingIterators` as a fixture whose `"base"` iterator always throws `.string "boom"`.
+-/
 def failingIterators : Machine :=
   { locals := [("base", .iterator 0)], iterators := fun _ => { script := fun _ => .failure (.string "boom") } }
 
+/--
+The test suite calls `identicalClosure` to construct `waiters.<method> { $0 === target }`.
+-/
 def identicalClosure (method : String) : Expr :=
   callWithTrailingClosure (.member "waiters" method) []
     (.mk .none (.inline (.expression (.binaryOperator "$0" "===" "target"))))
 
+/--
+The test suite uses `waiters` as a fixture containing two heap references, an integer, and `"target"` set to `.reference 1`.
+-/
 def waiters : Machine :=
   withLocals [("waiters", .array [.reference 1, .reference 2, .integer 3]), ("target", .reference 1)]
 
+/--
+The test suite evaluates `resumptions` to check that `resume()`, `resume(returning:)`, and `resume(throwing:)` append in FIFO order.
+-/
 def resumptions : List Resumption :=
   (runBody {} (.lines [
     .expression (call (.member "continuation" "resume")),
@@ -40,17 +82,29 @@ def resumptions : List Resumption :=
     .expression (call (.member "continuation" "resume") [labeled "throwing" (integer 3)])
   ]) (withLocals [("continuation", .opaque 1)])).2.resumptions
 
+/--
+The test suite calls `loopProgram` to build a `Program` whose `loopLimit` equals `limit`.
+-/
 def loopProgram (limit : Nat) : Program :=
   { loopLimit := limit }
 
+/--
+The test suite calls `drainLoop` to build a `while let item = items.popLast() { body }` loop followed by `return items`.
+-/
 def drainLoop (body : List Stmt) : List Stmt := [
   .whileStatement (.optionalBinding "item" (call (.member "items" "popLast"))) body,
   .returnStatement "items"
 ]
 
+/--
+The test suite uses `threeItems` as a fixture with local `"items"` holding `[1, 2, 3]`.
+-/
 def threeItems : Machine :=
   withLocals [("items", .array [.integer 1, .integer 2, .integer 3])]
 
+/--
+The test suite calls `matchSome` to test `guard case .some(let wrapped) = optional` on both `.some` and `.none`.
+-/
 def matchSome (optional : Value) : Outcome Value :=
   outcomeOf [
     .guardStatement (.patternMatch (.enumCase "some" [.valueBinding "wrapped"]) "optional")
@@ -58,12 +112,18 @@ def matchSome (optional : Value) : Outcome Value :=
     .returnStatement "wrapped"
   ] {} (withLocals [("optional", optional)])
 
+/--
+The test suite uses `iteratorMachine` as a two-iterator fixture (`"base"` yields `1` then finishes, `"other"` fails with `"boom"`).
+-/
 def iteratorMachine : Machine :=
   { locals := [("base", .iterator 0), ("other", .iterator 1)],
     iterators := fun identifier =>
       if identifier = 0 then AsyncIterator.ofList [.integer 1] .finished
       else AsyncIterator.ofList [] (.failure (.string "boom")) }
 
+/--
+The test suite evaluates `iteratorSteps` across five sequential `next()` calls to verify independent advancement of `"base"` and `"other"`.
+-/
 def iteratorSteps : List (Outcome Value) :=
   let first := runBody {} (.lines [.returnStatement (call (.member "base" "next"))]) iteratorMachine
   let second := runBody {} (.lines [.returnStatement (call (.member "base" "next"))]) first.2
@@ -72,38 +132,68 @@ def iteratorSteps : List (Outcome Value) :=
   let fifth := runBody {} (.lines [.returnStatement (call (.member "other" "next"))]) fourth.2
   [first.1, second.1, third.1, fourth.1, fifth.1]
 
+/--
+The test suite calls `filterOver` to evaluate `elements.filter { element in condition }` on `elements` and `machine`.
+-/
 def filterOver (elements : List Value) (condition : Expr) (machine : Machine := {}) : Outcome Value :=
   (runBody {} (.lines [.returnStatement (callWithTrailingClosure (.member "elements" "filter") []
     (.mk (.parameters ["element"]) (.inline (.expression condition))))])
     { machine with locals := ("elements", .array elements) :: machine.locals }).1
 
+/--
+The test suite calls `trueAfter` to evaluate `expression` for side effects or failures and return `true` if it succeeds.
+-/
 def trueAfter (expression : Expr) : Expr :=
   .member (.tuple [boolean true, expression]) "0"
 
+/--
+The test suite calls `counterLock` to build a `counter.withLock { value in statements }` call with optional extra `arguments`.
+-/
 def counterLock (statements : List Stmt) (arguments : List Argument := []) : Expr :=
   .call (.member "counter" "withLock") arguments .sameLine (some (.mk (.parameters ["value"]) (.lines statements)))
 
+/--
+The test suite uses `counterMachine` as a fixture with local `"counter"` initialized to `1`.
+-/
 def counterMachine : Machine :=
   withLocals [("counter", .integer 1)]
 
+/--
+The test suite calls `lockEvaluation` to run `counterLock` against `counterMachine` and return both outcome and updated `Machine`.
+-/
 def lockEvaluation (statements : List Stmt) (arguments : List Argument := []) : Evaluation Value :=
   runBody {} (.lines [.returnStatement (counterLock statements arguments)]) counterMachine
 
+/--
+The test suite uses `valueMethod` as a zero-argument Swift method returning implicit `self.value`.
+-/
 def valueMethod : Decl :=
   .function { name := .function "value" } (.lines [.returnStatement "value"])
 
+/--
+The test suite uses `addMethod` as a one-argument Swift method returning `self.value + amount`.
+-/
 def addMethod : Decl :=
   .function { name := .function "add", parameters := [{ name := "amount", type := "Int" }] }
     (.lines [.returnStatement (.binaryOperator "value" "+" "amount")])
 
+/--
+The test suite uses `methodProgram` to bind `"value"`, `"add"`, and an invalid non-function `"broken"` method denotation.
+-/
 def methodProgram : Program :=
   { methods := [("value", denoteMethod {} valueMethod), ("add", denoteMethod {} addMethod),
       ("broken", denoteMethod {} .blankLine)] }
 
+/--
+The test suite uses `objectMachine` as a fixture with `"box"` and `"self"` referencing heap object `{ value: 4 }`.
+-/
 def objectMachine : Machine :=
   { locals := [("box", .reference 0), ("self", .reference 0)], heap := fun _ => .record [("value", .integer 4)],
     nextAddress := 1 }
 
+/--
+The test suite runs `Tests.Interpreter.tests` to verify `Swift.Interpreter` semantics and maintain 100% branch coverage.
+-/
 def tests : List Test := [
   expect "Interpreter: a member of a type is a payload-free enum case"
     (fun _ => outcomeOf [.returnStatement (.member (.typeReference "Event") "next")])

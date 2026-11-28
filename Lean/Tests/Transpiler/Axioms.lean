@@ -1,5 +1,13 @@
 import Tests.Transpiler.Samples
 
+/-!
+# Sample Validation Axiom Checks
+
+In this file, we use `#guard_msgs` with `#print axioms` to check every `swift_validation` theorem in `Tests.Transpiler.Samples`.
+Each theorem must depend only on `propext`, `Classical.choice`, and `Quot.sound`.
+Each `info:` block directly before `#guard_msgs` is the expected compiler output, not a documentation comment.
+-/
+
 /--
 info: 'Tests.Transpiler.Buffer.canOffer.swift_validation' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/

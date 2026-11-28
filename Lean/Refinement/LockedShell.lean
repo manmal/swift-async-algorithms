@@ -1,6 +1,20 @@
 import Refinement.ContinuationShell
 import Refinement.LockedDriver
 
+/-!
+# Generic Locked Shell Refinement
+
+In this file, we prove generically that a generated `LockedShell` evaluated by `Swift.Interpreter` refines `LockedStateMachine.driveTask` and `System.signal`.
+The heap maps address `0` to the locked component object and address `handle + 1` to `CancellableContinuation` handle `handle`.
+
+Main laws:
+- `send_refines_signal`: calling `CancellableContinuation.send` on handle `handle` refines `System.signal`.
+- `advance_refines_driveTask`: `LockedShell.advance` produces the exact `AdvanceStop`, updated heap, and raw continuation resumption log of `driveTask`.
+- `synchronousRun_refines_driveTask`: synchronous `run(_:)` returns output, throws failure, or traps on `.wait` or `.trap`.
+- `asynchronousRun_refines_driveTask_without_wait`: asynchronous `run(_:)` matches `driveTask` whenever `advance` stops without `.wait`.
+- `synchronousMethod_refines_driveTask`: any synchronous `LockedMethod` with `failure = .impossible` refines `driveTask`.
+-/
+
 open Swift Transpiler Shells LockedStateMachine
 
 set_option linter.unusedSimpArgs false
@@ -10,35 +24,62 @@ namespace Refinement
 variable {State Event Output Failure Context : Type}
   [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context]
 
+/--
+The refinement proof uses `handleValue` to encode continuation handle `handle : Nat` as heap `.reference (handle + 1)` (leaving address `0` for the locked component).
+-/
 def handleValue (handle : Nat) : Value :=
   .reference (handle + 1)
 
+/--
+The refinement proof uses `rawEncoding` to encode waiter task indices inside `CancellableContinuation` as `.opaque` values.
+-/
 @[instance_reducible]
 def rawEncoding : Encode Nat :=
   ⟨.opaque⟩
 
+/--
+The refinement proof uses `continuationValue` to encode one `CancellableContinuation.State Nat Unit` as a heap object via `rawEncoding`.
+-/
 def continuationValue (state : CancellableContinuation.State Nat Unit) : Value :=
   @continuationObject Nat Unit rawEncoding _ state
 
+/--
+The refinement proof uses `continuationResumptions` to compute the `List Resumption` produced by a `CancellableContinuation.Action Nat Unit`.
+-/
 def continuationResumptions (action : CancellableContinuation.Action Nat Unit) : List Resumption :=
   @sendResumptions Nat Unit rawEncoding _ action
 
+/--
+The refinement proof uses `lockedObject` to represent the locked component object at heap address `0` with field `"state"` holding `encode state`.
+-/
 def lockedObject (state : State) : Value :=
   .record [("state", encode state)]
 
+/--
+The refinement proof uses `systemHeap` to lay out a `LockedStateMachine.System` on the Swift heap: address `0` holds `system.component`, and `address + 1` holds `system.continuations address`.
+-/
 def systemHeap (system : System State Event Output Failure Context) : Nat → Value
   | 0 => lockedObject system.component
   | address + 1 => continuationValue (system.continuations address)
 
+/--
+The refinement proof uses `systemMachine` to build a `Machine` whose heap matches `systemHeap system`, whose `nextAddress` is `system.nextHandle + 1`, and whose log is `resumptions`.
+-/
 def systemMachine (base : Machine) (system : System State Event Output Failure Context)
     (resumptions : List Resumption) : Machine :=
   { base with heap := systemHeap system, nextAddress := system.nextHandle + 1, resumptions := resumptions }
 
+/--
+The refinement proof uses `advanceLoopMachine` to set the locals `event`, `firstEvent`, and `self` (address `0`) at the start of each `advance` loop iteration.
+-/
 def advanceLoopMachine (base : Machine) (event firstEvent : Value) (system : System State Event Output Failure Context)
     (resumptions : List Resumption) : Machine :=
   { systemMachine base system resumptions with
     locals := [("event", event), ("firstEvent", firstEvent), ("self", .reference 0)] }
 
+/--
+The refinement proof uses `encodeAction` to encode `LockedStateMachine.Action` with continuation handles mapped through `handleValue`.
+-/
 def encodeAction : Action Output Failure Nat Context → Value
   | .complete output => .enumCase "complete" [encode output]
   | .fail error => .enumCase "fail" [encode error]
@@ -47,39 +88,63 @@ def encodeAction : Action Output Failure Nat Context → Value
   | .wait handle cancellable context => .enumCase "wait" [handleValue handle, .boolean cancellable, encode context]
   | .resume handle context => .enumCase "resume" [handleValue handle, encode context]
 
+/--
+The refinement proof builds `lockedProgram` with `Core.transition`, class prototype `CancellableContinuation` (starting `.idle`), method `resume` (`resumeDenotation`), and `loopLimit`.
+-/
 def lockedProgram (denotation : List Value → Outcome Value) (loopLimit : Nat) : Program :=
   { functions := [("Core.transition", denotation)],
     classes := [("CancellableContinuation", continuationValue .idle)],
     methods := [("resume", resumeDenotation)],
     loopLimit := loopLimit }
 
+/--
+The refinement proof uses `stopValue` to map a non-trapping `AdvanceStop` to the Swift `Stop` enum value returned by `advance(_:)`.
+-/
 def stopValue : AdvanceStop Output Failure Context → Value
   | .complete output => .enumCase "complete" [encode output]
   | .fail error => .enumCase "fail" [encode error]
   | .wait handle cancellable context => .enumCase "wait" [handleValue handle, .boolean cancellable, encode context]
   | .trap message => .string message
 
+/--
+The refinement proof uses `stopOutcome` to map `AdvanceStop` to the expected `Outcome Value` of `advance(_:)`.
+-/
 def stopOutcome : AdvanceStop Output Failure Context → Outcome Value
   | .trap message => .trapped message
   | stop => .completed (stopValue stop)
 
+/--
+The refinement proof uses `loopOutcome` to map `AdvanceStop` to the expected `Outcome Flow` from `iterate` inside `advance(_:)`.
+-/
 def loopOutcome : AdvanceStop Output Failure Context → Outcome Flow
   | .trap message => .trapped message
   | stop => .completed (.returned (stopValue stop))
 
 omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We observe that `System.setTask` leaves `continuations` unchanged.
+-/
 theorem system_setTask_continuations (system : System State Event Output Failure Context) (task : Nat)
     (value : Task Event Output Failure Context) : (system.setTask task value).continuations = system.continuations := rfl
 
 omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We observe that `System.setTask` leaves `component` unchanged.
+-/
 theorem system_setTask_component (system : System State Event Output Failure Context) (task : Nat)
     (value : Task Event Output Failure Context) : (system.setTask task value).component = system.component := rfl
 
 omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We observe that `System.setTask` leaves `nextHandle` unchanged.
+-/
 theorem system_setTask_nextHandle (system : System State Event Output Failure Context) (task : Nat)
     (value : Task Event Output Failure Context) : (system.setTask task value).nextHandle = system.nextHandle := rfl
 
 omit [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We prove that updating address `0` of `systemHeap system` to `lockedObject target.component` equals `systemHeap target` when `continuations` match.
+-/
 theorem systemHeap_of_written (system target : System State Event Output Failure Context) (written : Value)
     (component : written = lockedObject target.component) (continuations : target.continuations = system.continuations) :
     (fun other => if other = 0 then written else systemHeap system other) = systemHeap target := by
@@ -87,6 +152,9 @@ theorem systemHeap_of_written (system target : System State Event Output Failure
   cases other <;> simp [systemHeap, component, continuations]
 
 omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We prove that the action returned by `System.signal` equals the action returned by `CancellableContinuation.transition` on `system.continuations handle`.
+-/
 theorem signal_action (system : System State Event Output Failure Context) (handle : Nat)
     (event : CancellableContinuation.Event Nat Unit) :
     (system.signal handle event).1 = (CancellableContinuation.transition (system.continuations handle) event).1 := by
@@ -94,6 +162,9 @@ theorem signal_action (system : System State Event Output Failure Context) (hand
   split <;> rfl
 
 omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We specialize `resume_refines_transition` to `CancellableContinuation<Void>` with `rawEncoding` for use inside `advanceLoopStep_of_resume`.
+-/
 theorem resume_continuation (machine : Machine) (address : Nat) (state : CancellableContinuation.State Nat Unit)
     (stored : machine.heap address = continuationValue state) :
     resumeDenotation (.reference address) [(some "returning", .tuple [])] machine =
@@ -113,6 +184,9 @@ omit [Encode State] [Encode Event] [Encode Output] [Encode Failure] [Encode Cont
 variable (component : Component State Event Output Failure Context)
   (system : System State Event Output Failure Context)
 
+/--
+We prove that `System.settle` leaves `continuations`, `component`, and `nextHandle` unchanged.
+-/
 theorem settle_preserves (task : Nat) (action : CancellableContinuation.Action Nat Unit)
     (phase : Phase Event Context) :
     (system.settle task action phase).continuations = system.continuations ∧
@@ -121,6 +195,9 @@ theorem settle_preserves (task : Nat) (action : CancellableContinuation.Action N
   unfold System.settle
   split <;> exact ⟨rfl, rfl, rfl⟩
 
+/--
+We prove that `System.signal` updates only `continuations` at `handle` and leaves `component` and `nextHandle` unchanged.
+-/
 theorem signal_changes (handle : Nat) (event : CancellableContinuation.Event Nat Unit) :
     (system.signal handle event).2.continuations =
         updateAt system.continuations handle (CancellableContinuation.transition (system.continuations handle) event).2 ∧
@@ -129,22 +206,34 @@ theorem signal_changes (handle : Nat) (event : CancellableContinuation.Event Nat
   unfold System.signal
   split <;> exact ⟨rfl, rfl, rfl⟩
 
+/--
+We prove that `System.afterResume` updates `continuations` at `handle` via `CancellableContinuation.transition ... (.resume ())`.
+-/
 theorem afterResume_continuations (task handle : Nat) (context : Context) :
     (system.afterResume component task handle context).continuations =
       updateAt system.continuations handle
         (CancellableContinuation.transition (system.continuations handle) (.resume ())).2 := by
   simp only [System.afterResume, (settle_preserves _ _ _ _).1, (signal_changes _ _ _).1]
 
+/--
+We prove that `System.afterResume` preserves `system.component`.
+-/
 theorem afterResume_component (task handle : Nat) (context : Context) :
     (system.afterResume component task handle context).component = system.component := by
   simp only [System.afterResume, (settle_preserves _ _ _ _).2.1, (signal_changes _ _ _).2.1]
 
+/--
+We prove that `System.afterResume` preserves `system.nextHandle`.
+-/
 theorem afterResume_nextHandle (task handle : Nat) (context : Context) :
     (system.afterResume component task handle context).nextHandle = system.nextHandle := by
   simp only [System.afterResume, (settle_preserves _ _ _ _).2.2, (signal_changes _ _ _).2.2]
 
 end SystemFacts
 
+/--
+The proof file defines `interpret_advance` to unfold one iteration of `LockedShell.advanceLoopBody` under `Swift.Interpreter`.
+-/
 syntax "interpret_advance " "[" Lean.Parser.Tactic.simpArg,* "]" : tactic
 
 macro_rules
@@ -165,6 +254,9 @@ variable (shell : LockedShell) (component : Component State Event Output Failure
   (denotation : List Value → Outcome Value) (loopLimit : Nat) (base : Machine) (firstEvent : Value)
   (resumptions : List Resumption) (task : Nat)
 
+/--
+We prove that one `advance` iteration on a `.complete output` action updates heap address `0` and returns `.complete(output)`.
+-/
 theorem advanceLoopStep_of_complete
     (validated : ∀ state event, denotation [encode state, encode event] =
       .completed (.tuple [encodeAction (component.transition state event).1, encode (component.transition state event).2]))
@@ -178,6 +270,9 @@ theorem advanceLoopStep_of_complete
   funext other
   cases other <;> simp [systemHeap, lockedObject, system_setTask_component, system_setTask_continuations]
 
+/--
+We prove that one `advance` iteration on a `.fail error` action updates heap address `0` and returns `.fail(error)`.
+-/
 theorem advanceLoopStep_of_fail
     (validated : ∀ state event, denotation [encode state, encode event] =
       .completed (.tuple [encodeAction (component.transition state event).1, encode (component.transition state event).2]))
@@ -191,6 +286,9 @@ theorem advanceLoopStep_of_fail
   funext other
   cases other <;> simp [systemHeap, lockedObject, system_setTask_component, system_setTask_continuations]
 
+/--
+We prove that one `advance` iteration on a `.wait` action updates heap address `0` and returns `.wait(handle, cancellable, context)`.
+-/
 theorem advanceLoopStep_of_wait
     (validated : ∀ state event, denotation [encode state, encode event] =
       .completed (.tuple [encodeAction (component.transition state event).1, encode (component.transition state event).2]))
@@ -205,6 +303,9 @@ theorem advanceLoopStep_of_wait
   funext other
   cases other <;> simp [systemHeap, lockedObject, system_setTask_component, system_setTask_continuations]
 
+/--
+We prove that one `advance` iteration on a `.trap message` action updates heap address `0` and traps with `message`.
+-/
 theorem advanceLoopStep_of_trap
     (validated : ∀ state event, denotation [encode state, encode event] =
       .completed (.tuple [encodeAction (component.transition state event).1, encode (component.transition state event).2]))
@@ -218,6 +319,9 @@ theorem advanceLoopStep_of_trap
   funext other
   cases other <;> simp [systemHeap, lockedObject, system_setTask_component, system_setTask_continuations]
 
+/--
+We prove that one `advance` iteration on a `.create context` action allocates a fresh `.idle` continuation at `system.nextHandle + 1` and updates `event` to `.created`.
+-/
 theorem advanceLoopStep_of_create (handleArguments : List Ty)
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,
@@ -241,6 +345,10 @@ theorem advanceLoopStep_of_create (handleArguments : List Ty)
       simp [systemHeap, system_setTask_continuations, fresh]
     · simp [systemHeap, system_setTask_continuations, same]
 
+/--
+We prove that one `advance` iteration on `.resume handle context` calls `handle.resume(returning: ())` and updates the continuation heap slot and resumption log.
+The iteration then either traps or sets `event` to `.resumed`.
+-/
 theorem advanceLoopStep_of_resume
     (resumedEncoding : ∀ handle delivered context, encode (component.resumed handle delivered context) =
       .enumCase "resumed" [handleValue handle, .boolean delivered, encode context])
@@ -280,6 +388,12 @@ theorem advanceLoopStep_of_resume
 end Steps
 
 omit [Encode Event] [Encode Output] [Encode Failure] [Encode Context] in
+/--
+We prove that running `CancellableContinuation.send(_:)` on heap address `handle + 1` refines `System.signal system handle event`.
+
+For a Swift engineer, this theorem connects the continuation shell directly to the handle bank inside `LockedStateMachine.System`.
+The theorem assumes `Swift.Interpreter` sequential semantics and a heap laid out by `systemMachine`.
+-/
 theorem send_refines_signal (base : Machine) (system : System State Event Output Failure Context) (handle : Nat)
     (event : CancellableContinuation.Event Nat Unit) (resumptions : List Resumption) :
     sendDenotation (.reference (handle + 1)) [(none, @encode _ (@CancellableContinuation.Event.instEncode Nat Unit
@@ -307,6 +421,9 @@ variable (shell : LockedShell) (component : Component State Event Output Failure
   (permitted : System State Event Output Failure Context → Nat → Event → Prop)
   (Invariant : System State Event Output Failure Context → Prop) (task : Nat) (base : Machine)
 
+/--
+We prove by induction on `fuel` that `iterate fuel` over `shell.advanceLoopBody` refines `driveTask` across arbitrary `.create` and `.resume` chains.
+-/
 theorem iterate_refines_driveTask
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,
@@ -391,9 +508,19 @@ theorem iterate_refines_driveTask
            exact induction _ _ _ innerStop innerFinal innerActions
              (invariantStep _ _ transitionedInvariant resumed) resumedPhase inner)
 
+/--
+The refinement proof uses `advanceDenotation` to evaluate `shell.advance` under `lockedProgram denotation loopLimit`.
+-/
 def advanceDenotation (denotation : List Value → Outcome Value) (loopLimit : Nat) : MethodDenotation :=
   denoteMethod (lockedProgram denotation loopLimit) shell.advance
 
+/--
+We prove that generated `LockedShell.advance(_:)` refines `driveTask`.
+
+For a Swift engineer, this theorem guarantees that `advance(_:)` performs the exact locked transitions, handle allocations, and continuation resumes.
+The loop stops at `.complete`, `.fail`, `.wait`, or `.trap` just like `driveTask`.
+The theorem assumes `Swift.Interpreter` sequential semantics, atomic `withLock`, a validated `transition`, an `Invariant` ensuring fresh handles are `.idle`, and `driveTask` finishing within `fuel`.
+-/
 theorem advance_refines_driveTask
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,
@@ -425,15 +552,27 @@ theorem advance_refines_driveTask
   rw [body, iterated]
   cases stop <;> rfl
 
+/--
+The refinement proof builds `synchronousRunProgram` by binding method `"advance"` to `advanceDenotation`.
+-/
 def synchronousRunProgram (denotation : List Value → Outcome Value) (loopLimit : Nat) : Program :=
   { methods := [("advance", advanceDenotation shell denotation loopLimit)] }
 
+/--
+The refinement proof uses `synchronousRunOutcome` to map `AdvanceStop` to the expected `Outcome Value` of synchronous `run(_:)`, trapping on `.wait`.
+-/
 def synchronousRunOutcome (name : String) : AdvanceStop Output Failure Context → Outcome Value
   | .complete output => .completed (encode output)
   | .fail error => .thrown (encode error)
   | .wait _ _ _ => .trapped (name ++ " received a wait action outside of an asynchronous call.")
   | .trap message => .trapped message
 
+/--
+We prove that generated synchronous `LockedShell.run(_:)` refines `driveTask`.
+
+For a Swift engineer, this theorem guarantees that synchronous `run(_:)` returns `output`, throws `error`, or traps with the exact message if `.wait` or `.trap` occurs.
+The theorem assumes the same hypotheses as `advance_refines_driveTask`.
+-/
 theorem synchronousRun_refines_driveTask
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,
@@ -466,13 +605,26 @@ theorem synchronousRun_refines_driveTask
       Pattern.bindingsAll, Machine.bindAll, callFunction, Literal.value, restoreLocals, systemMachine,
       synchronousRunOutcome, handleValue]
 
+/--
+The refinement proof builds `asynchronousRunProgram` with `"advance"` bound to `advanceDenotation` and `loopLimit := extraIterations + 1`.
+-/
 def asynchronousRunProgram (denotation : List Value → Outcome Value) (fuel extraIterations : Nat) : Program :=
   { methods := [("advance", advanceDenotation shell denotation fuel)], loopLimit := extraIterations + 1 }
 
+/--
+The refinement proof uses `stopsToWait` to identify whether an `AdvanceStop` is `.wait`.
+-/
 def stopsToWait : AdvanceStop Output Failure Context → Bool
   | .wait _ _ _ => true
   | _ => false
 
+/--
+We prove that generated asynchronous `LockedShell.run(_:)` refines `driveTask` whenever `advance` stops without `.wait`.
+
+For a Swift engineer, this theorem guarantees that the uncontended fast path of asynchronous `run(_:)` returns, throws, or traps identically to Lean.
+No suspension occurs on that path.
+The theorem assumes the hypotheses of `advance_refines_driveTask`, `stopsToWait stop = false`, and `loopLimit = extraIterations + 1`. The `.wait` suspension path is trusted.
+-/
 theorem asynchronousRun_refines_driveTask_without_wait
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,
@@ -510,17 +662,33 @@ theorem asynchronousRun_refines_driveTask_without_wait
       Literal.value, restoreLocals, systemMachine, synchronousRunOutcome, handleValue, iterate, evalCondition,
       Machine.bind]
 
+/--
+The refinement proof uses `synchronousRunDenotation` to evaluate `shell.synchronousRun` under `synchronousRunProgram`.
+-/
 def synchronousRunDenotation (denotation : List Value → Outcome Value) (loopLimit : Nat) : MethodDenotation :=
   denoteMethod (synchronousRunProgram shell denotation loopLimit) shell.synchronousRun
 
+/--
+The refinement proof builds `synchronousMethodProgram` by binding `"run"` to `synchronousRunDenotation`.
+-/
 def synchronousMethodProgram (denotation : List Value → Outcome Value) (loopLimit : Nat) : Program :=
   { methods := [("run", synchronousRunDenotation shell denotation loopLimit)] }
 
+/--
+The refinement proof uses `synchronousMethodOutcome` to map `synchronousRunOutcome` through `try!` and optional discard (`_ = ...`).
+-/
 def synchronousMethodOutcome (returnsOutput : Bool) : Outcome Value → Outcome Value
   | .thrown _ => .trapped "try! found an error"
   | .completed value => .completed (if returnsOutput then value else .unit)
   | other => other
 
+/--
+We prove that any synchronous public `LockedMethod` with `failure = .impossible` and an implicit-member event refines `driveTask`.
+
+For a Swift engineer, this theorem guarantees that generated synchronous public APIs such as `tryLock()` and `unlock()` submit their exact event to `run`.
+They return or discard the result as specified and leave the heap and resumption log identical to `driveTask`.
+The theorem assumes the hypotheses of `synchronousRun_refines_driveTask` plus `method.isAsync = false`, `method.failure = .impossible`, and matching `event` encoding.
+-/
 theorem synchronousMethod_refines_driveTask
     (handleIsContinuation : shell.handle = .named "CancellableContinuation" handleArguments)
     (createdEncoding : ∀ handle context,

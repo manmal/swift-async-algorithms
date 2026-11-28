@@ -3,52 +3,121 @@ import Transpiler.Names
 import Transpiler.Registry
 import Transpiler.Term
 
+/-!
+# Lean Reification and the Transpilable Subset
+
+In this file, we inspect Lean kernel declarations in `MetaM` and reify them into `Transpiler.Term` values.
+This module enforces the Lean-side transpilable subset before `Transpiler.Translate` lowers the result to Swift.
+
+## The Transpilable Lean Subset
+
+Every declaration passed to `derive_swift` must obey these rules:
+- **Names**: every component, type, field, case, function, and type-parameter name must pass `isSwiftIdentifier`.
+- **Structures**: every parameter must be an explicit `Type` parameter. Fields can have reifiable default values.
+- **Inductive types**: the type must be non-recursive with zero indices, every parameter must be an explicit `Type` parameter, and every constructor field must be explicit.
+- **Functions**: the function must be non-recursive (no `brecOn` or `WellFounded.fix`), must start with zero or more implicit `Type` parameters, and all later parameters must be explicit.
+- **Types**: `Bool`, `Nat`, `String`, `Unit`/`PUnit`, `Empty`, `Option`, `Prod`, `List`, and `Except`. Component type parameters, own types, and foreign derived types must be fully applied.
+- **Terms**: local variables, literals, `let`, structure literals and projections, pairs, `[]`, `::`, `!`, `&&`, `||`, `==` (`Nat`, `Bool`, `String`), `+` (`Nat`), and `++` (`List`).
+- **More terms**: `List.filter` (the only place for a lambda), `List.isEmpty`, `List.length`, `if`/`cond`, `match` without equation hypotheses, `id`, `Coverage.hit`, own helpers, and foreign functions.
+- **Patterns**: variables, `_`, `Bool`, `Unit`/`PUnit`, `Prod.mk`, `[]`, `::`, and enumeration constructors. Structure patterns are rejected. Bind a variable and project fields instead.
+
+Main definitions:
+- `OwnType`, `OwnFunction`, `Known`, and `Scope`: reification environment and fresh-name tracker.
+- `reifyType`, `reifyPattern`, `reifyTerm`, `reifyApplication`, and `reifyMatch`: recursive kernel-expression reifiers.
+- `reifyStructure`, `reifyInductive`, and `reifyFunction`: top-level declaration reifiers.
+-/
+
 open Lean Meta
 
 namespace Transpiler
 
+/--
+The reifier stores one `OwnType` for each structure or enumeration already reified in the current component.
+-/
 structure OwnType where
+  /-- The fully qualified Lean declaration name. -/
   leanName : Name
+  /-- The nested Swift type name. -/
   swiftName : String
+  /-- The number of explicit `Type` parameters on this Lean type. -/
   arity : Nat
+  /-- `true` for a Lean `structure`, `false` for a non-structure `inductive`. -/
   isStructure : Bool
   deriving Inhabited
 
+/--
+The reifier stores one `OwnFunction` for each helper already reified earlier in the current component.
+-/
 structure OwnFunction where
+  /-- The fully qualified Lean function name. -/
   leanName : Name
+  /-- The Swift `static func` name. -/
   swiftName : String
+  /-- The number of leading implicit `Type` parameters. -/
   typeArity : Nat
+  /-- The number of explicit value parameters. -/
   explicitArity : Nat
   deriving Inhabited
 
+/--
+The reifier passes `Known` through a component to resolve self-referential types and earlier helper calls.
+-/
 structure Known where
+  /-- The Lean namespace of the component under reification. -/
   namespaceName : Name
+  /-- The target Swift namespace `enum` name. -/
   swiftName : String
+  /-- The component's generic type parameter names in declaration order. -/
   parameterNames : List String
+  /-- Own types reified so far in declaration order. -/
   types : List OwnType := []
+  /-- Own functions reified so far in declaration order. -/
   functions : List OwnFunction := []
 
+/--
+The reifier passes `Scope` to map Lean free variables to collision-free Swift parameter and local names.
+-/
 structure Scope where
+  /-- Type-parameter free variables mapped to their Swift generic parameter names. -/
   parameters : List (FVarId × String) := []
+  /-- Value-level local free variables mapped to their assigned Swift local names. -/
   locals : List (FVarId × String) := []
+  /-- All Swift names already reserved in this scope to prevent collisions. -/
   taken : List String := []
 
+/--
+The reifier calls `Scope.bind` to assign a fresh Swift local name to `freeVariable` and record it in `scope`.
+-/
 def Scope.bind (scope : Scope) (freeVariable : FVarId) (raw : Name) : String × Scope :=
   let name := freshName scope.taken raw.eraseMacroScopes.toString
   (name, { scope with locals := (freeVariable, name) :: scope.locals, taken := name :: scope.taken })
 
+/--
+The reifier calls `requireIdentifier` to fail elaboration if `name` is not a valid non-keyword Swift identifier for `role`.
+-/
 def requireIdentifier (name : String) (role : String) : MetaM Unit := do
   unless isSwiftIdentifier name do
     throwError "the {role} name `{name}` is not a valid Swift identifier"
 
+/--
+The reifier calls `lastComponent` to extract the final segment of a hierarchical Lean `Name`.
+-/
 def lastComponent (name : Name) : String :=
   match name with
   | .str _ last => last
   | _ => name.toString
 
+/--
+The reifier calls `isTypeUniverse` to check whether `type` reduces to `Type` (`Sort 1`).
+-/
 def isTypeUniverse (type : Expr) : MetaM Bool := do
   return (← whnf type) matches .sort (.succ .zero)
 
+/--
+The reifier calls `reifyType` to translate a Lean type expression into a `TypeTerm` within the transpilable subset.
+
+Foreign derived types with fewer type parameters than their owning component are padded with `.empty` (`Never`).
+-/
 partial def reifyType (known : Known) (scope : Scope) (type : Expr) : MetaM TypeTerm := do
   let type := (← instantiateMVars type).cleanupAnnotations
   let arguments := type.getAppArgs
@@ -84,6 +153,9 @@ partial def reifyType (known : Known) (scope : Scope) (type : Expr) : MetaM Type
       throwError "unsupported type `{type}`"
   | _ => throwError "unsupported type `{type}`"
 
+/--
+The reifier calls `swiftCaseName` to map Lean constructor names to Swift case names, renaming `Except.ok`/`Except.error` to `success`/`failure`.
+-/
 def swiftCaseName (constructor : Name) : String :=
   match constructor with
   | ``Option.some => "some"
@@ -92,11 +164,19 @@ def swiftCaseName (constructor : Name) : String :=
   | ``Except.error => "failure"
   | _ => lastComponent constructor
 
+/--
+The reifier calls `isEnumerationConstructor` to check whether `constructor` belongs to `Option`, `Except`, an own non-structure inductive, or a foreign non-structure inductive.
+-/
 def isEnumerationConstructor (known : Known) (environment : Environment) (constructor : ConstructorVal) : Bool :=
   constructor.induct == ``Option || constructor.induct == ``Except ||
     (known.types.any fun own => own.leanName == constructor.induct && !own.isStructure) ||
     ((findForeignType? environment constructor.induct).isSome && !isStructure environment constructor.induct)
 
+/--
+The reifier calls `reifyPattern` to convert one matcher-conclusion pattern expression into a `PatternTerm`.
+
+Unused free variables become `.wildcard`, `Unit.unit` becomes `.wildcard`, and structure constructor patterns fail with an error.
+-/
 partial def reifyPattern (known : Known) (names : List (FVarId × String)) (pattern : Expr) : MetaM PatternTerm := do
   let pattern := pattern.cleanupAnnotations
   let arguments := pattern.getAppArgs
@@ -126,18 +206,27 @@ partial def reifyPattern (known : Known) (names : List (FVarId × String)) (patt
       | _ => throwError "unsupported pattern `{pattern}`: only constructor patterns, variables, and _ are supported"
   | _ => throwError "unsupported pattern `{pattern}`: only constructor patterns, variables, and _ are supported"
 
+/--
+The reifier calls `lambdaBinderNames` to extract up to `count` source binder names from nested lambdas for readable Swift pattern variable names.
+-/
 def lambdaBinderNames (term : Expr) (count : Nat) : List (Option Name) :=
   match count, term.consumeMData with
   | 0, _ => []
   | count + 1, .lam name _ body _ => some name :: lambdaBinderNames body count
   | count + 1, _ => none :: lambdaBinderNames term count
 
+/--
+The reifier calls `typeArgumentsMatch` to verify that an own-helper call passes the enclosing component's type parameters in exact prefix order.
+-/
 def typeArgumentsMatch (scope : Scope) (arguments : Array Expr) : Bool :=
   arguments.toList.zip (scope.parameters.reverse.take arguments.size) |>.all fun (argument, (freeVariable, _)) =>
     argument.cleanupAnnotations == .fvar freeVariable
 
 mutual
 
+/--
+The reifier calls `reifyTerm` to convert one Lean kernel expression into a `Term`, rejecting standalone lambdas and unsupported syntax.
+-/
 partial def reifyTerm (known : Known) (scope : Scope) (term : Expr) : MetaM Term := do
   let term := (← instantiateMVars term).cleanupAnnotations.headBeta
   match term with
@@ -170,6 +259,11 @@ partial def reifyTerm (known : Known) (scope : Scope) (term : Expr) : MetaM Term
     | .const name _ => reifyApplication known scope term name arguments
     | _ => throwError "unsupported term `{term}`"
 
+/--
+The reifier calls `reifyApplication` to recognize every supported Lean constant application, constructor, projection function, and own or foreign helper call.
+
+When `coverage.instrument` wraps branches in `Coverage.hit`, this function applies the thunk to `Unit.unit` so coverage instrumentation never changes derived Swift code.
+-/
 partial def reifyApplication (known : Known) (scope : Scope) (term : Expr) (name : Name) (arguments : Array Expr) :
     MetaM Term := do
   let reify := reifyTerm known scope
@@ -262,6 +356,12 @@ partial def reifyApplication (known : Known) (scope : Scope) (term : Expr) (name
         (← (arguments.extract entry.typeArity arguments.size).toList.mapM reify)
     throwError "unsupported term `{term}`"
 
+/--
+The reifier calls `reifyMatch` to recover surface pattern arms from a Lean `MatcherApp` by instantiating a fresh `motive` variable.
+
+Each alternative's conclusion `motive p₁ ... pₙ` exposes the exact patterns `p₁ ... pₙ` for the discriminants.
+Matches with remaining arguments (function-valued matches) or propositional equation hypotheses fail with an error.
+-/
 partial def reifyMatch (known : Known) (scope : Scope) (application : MatcherApp) : MetaM Term := do
   unless application.remaining.isEmpty do
     throwError "unsupported match: the match gives a function"
@@ -299,6 +399,9 @@ partial def reifyMatch (known : Known) (scope : Scope) (application : MatcherApp
 
 end
 
+/--
+The reifier calls `typeParameterCount` to count leading `Type` binders matching the requested `explicit` binder style.
+-/
 def typeParameterCount (type : Expr) (explicit : Bool) : MetaM Nat :=
   forallTelescope type fun freeVariables _ => do
     let mut count := 0
@@ -311,12 +414,18 @@ def typeParameterCount (type : Expr) (explicit : Bool) : MetaM Nat :=
         break
     return count
 
+/--
+The reifier calls `parameterScope` to initialize a `Scope` with component type variables and reserved Swift type and helper names.
+-/
 def parameterScope (known : Known) (typeVariables : Array Expr) : Scope :=
   let parameters := (typeVariables.toList.zip known.parameterNames).map fun (freeVariable, name) =>
     (freeVariable.fvarId!, name)
   { parameters := parameters.reverse, taken := known.parameterNames ++ known.functions.map (·.swiftName) ++
       ["Array", "Int", "Bool", "String", "Void", "Never", "Result"] }
 
+/--
+The reifier calls `reifyStructure` to validate and reify a Lean `structure`, including any default field expressions.
+-/
 def reifyStructure (known : Known) (name : Name) : MetaM (DeclarationTerm × OwnType) := do
   let environment ← getEnv
   let some information := getStructureInfo? environment name
@@ -345,6 +454,9 @@ def reifyStructure (known : Known) (name : Name) : MetaM (DeclarationTerm × Own
     return fields.toList
   return (.structure swiftName fields, { leanName := name, swiftName, arity, isStructure := true })
 
+/--
+The reifier calls `reifyInductive` to validate and reify a non-recursive, index-free Lean `inductive` type into an enumeration declaration.
+-/
 def reifyInductive (known : Known) (name : Name) : MetaM (DeclarationTerm × OwnType) := do
   let inductiveType ← getConstInfoInduct name
   let swiftName := lastComponent name
@@ -370,6 +482,11 @@ def reifyInductive (known : Known) (name : Name) : MetaM (DeclarationTerm × Own
       return { name := caseName, payload := payload.toList : CaseTerm }
   return (.enumeration swiftName cases, { leanName := name, swiftName, arity, isStructure := false })
 
+/--
+The reifier calls `reifyFunction` to validate and reify a non-recursive Lean `def` into a `FunctionTerm`.
+
+The check rejects recursion by scanning the kernel body for `brecOn` or `WellFounded.fix`.
+-/
 def reifyFunction (known : Known) (name : Name) : MetaM (FunctionTerm × OwnFunction) := do
   let information ← getConstInfoDefn name
   let swiftName := lastComponent name

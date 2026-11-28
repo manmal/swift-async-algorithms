@@ -2,24 +2,57 @@ import Shells.ContinuationShell
 import Shells.LockedShell
 import Shells.IteratorShell
 
+/-!
+# Concrete Swift Shell Specifications
+
+In this file, we instantiate the shell generators for all six public Swift concurrency components.
+Each definition specifies the Swift API surface, generic constraints, extensions, and core wiring for one component.
+
+## Refinement Boundary
+
+- `cancellableContinuation`: `send` and `resume(returning:)` have refinement proofs in `Refinement.ContinuationShell`. `wait` and `waitUnlessCancelled` suspend tasks and are trusted.
+- `asyncMutex`: `advance`, synchronous `run`, `tryLock`, `unlock`, and the non-waiting fast path of asynchronous `run` have refinement proofs in `Refinement.AsyncMutexShell`. `lock`, `lockUnlessCancelled`, `withLock`, `withLockUnlessCancelled`, and the `.wait` branch of asynchronous `run` suspend tasks or use `defer`/`do ... catch` and are trusted.
+- `finishedSequence`, `asyncSingleSequence`, `asyncPairwiseSequence`, and `unwrapResultSequence`: `Iterator.next(isolation:)` has refinement proofs in `Refinement.IteratorShells`. Initializers, `makeAsyncIterator()`, `next()` forwarding wrappers, and `AsyncSequence` extension helpers (`pairwise`, `unwrapResult`) are trusted.
+
+Main definitions:
+- `cancellableContinuation`: specification for `CancellableContinuation.swift`.
+- `asyncMutexTryLock`, `asyncMutexUnlock`, and `asyncMutex`: specification for `AsyncMutex.swift`.
+- `finishedSequence`, `asyncSingleSequence`, `asyncPairwiseSequence`, and `unwrapResultSequence`: specifications for the four generated `AsyncSequence` files.
+-/
+
 open Swift
 
 namespace Shells
 
+/--
+The generator uses `cancellableContinuation` to emit `CancellableContinuation.swift` around `CancellableContinuationCore`.
+-/
 def cancellableContinuation : ContinuationShell where
   name := "CancellableContinuation"
   success := "Success"
   core := "CancellableContinuationCore"
   cancellationError := call "CancellationError"
 
+/--
+The generator uses `asyncMutexTryLock` to emit `AsyncMutex.tryLock() -> Bool`, refined by `asyncMutex_tryLock_refines_driveTask`.
+-/
 def asyncMutexTryLock : LockedMethod :=
   { attributes := ["discardableResult"], name := "tryLock", isAsync := false, returnsOutput := true,
     failure := .impossible, event := .implicitMember "tryLock" }
 
+/--
+The generator uses `asyncMutexUnlock` to emit `AsyncMutex.unlock()`, refined by `asyncMutex_unlock_refines_driveTask`.
+-/
 def asyncMutexUnlock : LockedMethod :=
   { name := "unlock", isAsync := false, returnsOutput := false, failure := .impossible,
     event := .implicitMember "unlock" }
 
+/--
+The generator uses `asyncMutex` to emit `AsyncMutex.swift` around `AsyncMutexCore<CancellableContinuation<Void>>`.
+
+We prove refinement theorems for `tryLock`, `unlock`, `advance`, synchronous `run`, and non-waiting asynchronous `run`.
+We trust `lock`, `lockUnlessCancelled`, `withLock`, and `withLockUnlessCancelled` because they suspend tasks or use `defer`.
+-/
 def asyncMutex : LockedShell where
   name := "AsyncMutex"
   core := "AsyncMutexCore"
@@ -57,6 +90,9 @@ def asyncMutex : LockedShell where
       ])
   ]
 
+/--
+The generator uses `finishedSequence` to emit `FinishedSequence.swift`, a non-throwing, non-emitting sequence refined by `finishedSequence_next_refines_callNext`.
+-/
 def finishedSequence : IteratorShell where
   name := "FinishedSequence"
   genericParameters := []
@@ -72,6 +108,9 @@ def finishedSequence : IteratorShell where
   fails := false
   extensions := []
 
+/--
+The generator uses `asyncSingleSequence` to emit `AsyncSingleSequence.swift`, a one-element sequence refined by `asyncSingleSequence_next_refines_callNext`.
+-/
 def asyncSingleSequence : IteratorShell where
   name := "AsyncSingleSequence"
   genericParameters := ["Element", { name := "Failure", constraint := some "Error" }]
@@ -109,9 +148,15 @@ def asyncSingleSequence : IteratorShell where
       []
   ]
 
+/--
+The shell specifications use `baseElement` as shorthand for the Swift member type `Base.Element`.
+-/
 def baseElement : Ty :=
   .member "Base" "Element"
 
+/--
+The generator uses `asyncPairwiseSequence` to emit `AsyncPairwiseSequence.swift` and `AsyncSequence.pairwise()`, refined by `asyncPairwiseSequence_next_refines_callNext`.
+-/
 def asyncPairwiseSequence : IteratorShell where
   name := "AsyncPairwiseSequence"
   genericParameters := [{ name := "Base", constraint := some "AsyncSequence" }]
@@ -137,9 +182,15 @@ def asyncPairwiseSequence : IteratorShell where
     ]
   ]
 
+/--
+The shell specifications use `resultOf` to construct the Swift type `Result<success, failure>`.
+-/
 def resultOf (success failure : Ty) : Ty :=
   .named "Result" [success, failure]
 
+/--
+The generator uses `unwrapResultSequence` to emit `UnwrapResultSequence.swift` and `AsyncSequence.unwrapResult()`, refined by `unwrapResultSequence_next_refines_callNext`.
+-/
 def unwrapResultSequence : IteratorShell where
   name := "UnwrapResultSequence"
   genericParameters := [{ name := "Upstream", constraint := some "AsyncSequence" }, "Success",

@@ -2,7 +2,17 @@ import Lean
 import Swift.Syntax
 import Transpiler.Term
 
+/-!
+# Syntax and IR Quoting (`ToExpr`)
+
+In this file, we derive `Lean.ToExpr` instances for all `Swift.Syntax` types and all `Transpiler.Term` intermediate representation types.
+The command elaborator in `Transpiler.Command` calls `toExpr` during `derive_swift` to embed derived AST values as kernel definitions.
+Because `deriving instance` commands do not accept documentation comments, this module uses line comments for the two derived groups.
+-/
+
 open Lean
+
+-- `ToExpr` instances for `Swift.Syntax` types so `derive_swift` can store derived Swift AST values in kernel definitions.
 
 deriving instance ToExpr for Swift.Ty, Swift.Throws
 
@@ -40,6 +50,8 @@ deriving instance ToExpr for Swift.FunctionHeader
 deriving instance ToExpr for Swift.StoredProperty
 
 deriving instance ToExpr for Swift.Decl
+
+-- `ToExpr` instances for `Transpiler.Term` IR types so `derive_swift` can store `swiftComponentTerm` for inspection and tests.
 
 deriving instance ToExpr for Transpiler.TypeTerm
 

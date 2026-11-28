@@ -1,44 +1,85 @@
 import Tests.Framework
 import Tests.Transpiler.Samples
 
+/-!
+# Transpiler Unit Tests
+
+In this file, we define runtime unit tests for `Transpiler.Names`, `Transpiler.Encode`, `Transpiler.Lemmas`, `Transpiler.Component`, `Transpiler.Translate`, and derived `swiftDenotation` evaluation.
+These tests verify concrete transpiler behavior and maintain 100% branch coverage across every measured transpiler module.
+
+Main definitions:
+- `denotationTests`, `roundTripTests`, `namesTests`, `encodeTests`, `filterTests`, and `translateTests`: grouped unit test lists.
+- `Tests.Transpiler.Units.tests`: combined list added to `Tests.all`.
+-/
+
 open Swift Transpiler
 
 namespace Tests.Transpiler.Units
 
+/--
+The unit tests call `printAll` to render a list of `Swift.Decl` values at indentation level `0`.
+-/
 def printAll (declarations : List Decl) : String :=
   Decl.printLines 0 declarations
 
+/--
+The unit tests call `describeResult` to flatten an `Except String String` into plain text or `"error: ..."` for `expect` comparisons.
+-/
 def describeResult : Except String String → String
   | .ok text => text
   | .error message => "error: " ++ message
 
+/--
+The unit tests call `roundTrip` to re-translate a quoted `ComponentTerm` through `DeclarationTerm.toSwift` and print its declarations, generic parameters, and conformances.
+-/
 def roundTrip (term : ComponentTerm) (component : Component) : String :=
   describeResult ((term.declarations.mapM fun (declaration : DeclarationTerm) =>
     declaration.toSwift term.context).map fun declarations =>
       printAll declarations ++ printAll (component.genericParameters.map fun parameter => .enumCase parameter.print []) ++
         printAll component.conformances)
 
+/--
+The unit tests call `expectedRoundTrip` to format the corresponding declarations stored directly on `component` and `term`.
+-/
 def expectedRoundTrip (term : ComponentTerm) (component : Component) : String :=
   printAll (component.types ++ component.functions.map (·.declaration)) ++
     printAll (term.genericParameters.map fun parameter => .enumCase parameter.print []) ++
     printAll term.sendableExtensions
 
+/--
+The unit tests use `bufferState` as a non-empty open `Buffer.State Nat String` fixture.
+-/
 def bufferState : Buffer.State Nat String :=
   { pending := some 4, delivered := 2, label := "busy" }
 
+/--
+The unit tests use `closedState` as a closed `Buffer.State Nat String` fixture.
+-/
 def closedState : Buffer.State Nat String :=
   { bufferState with isOpen := false }
 
+/--
+The unit tests use `emptyState` as the default empty `Buffer.State Nat String` fixture.
+-/
 def emptyState : Buffer.State Nat String :=
   {}
 
+/--
+The unit tests use `queueWaiters` as a three-element `Queue.Waiter` fixture for `filter` tests.
+-/
 def queueWaiters : List Queue.Waiter :=
   [{ identifier := 1, label := "first" }, { identifier := 2, label := "second" }, { identifier := 1, label := "third" }]
 
+/--
+The unit tests call `validates` to check at runtime that `denotation arguments` equals `.completed (encode result)`.
+-/
 def validates {Result : Type} [Encode Result] (denotation : List Value → Outcome Value) (arguments : List Value)
     (result : Result) : Bool :=
   denotation arguments == .completed (encode result)
 
+/--
+The unit tests run `denotationTests` to execute derived `swiftDenotation` functions on sample inputs and check `denoteFunction` error paths.
+-/
 def denotationTests : List Test := [
   expect "Denotation: Buffer.transition offer with an empty buffer"
     (fun _ => validates Buffer.transition.swiftDenotation
@@ -104,6 +145,9 @@ def denotationTests : List Test := [
     (fun _ => denoteFunction {} .blankLine []) (.stuck "the declaration is not a function")
 ]
 
+/--
+The unit tests run `roundTripTests` to verify that re-translating each sample `swiftComponentTerm` reproduces its stored `swiftComponent`.
+-/
 def roundTripTests : List Test := [
   expect "Translate: BufferCore round trip" (fun _ => roundTrip Buffer.swiftComponentTerm Buffer.swiftComponent)
     (expectedRoundTrip Buffer.swiftComponentTerm Buffer.swiftComponent),
@@ -119,6 +163,9 @@ def roundTripTests : List Test := [
     (expectedRoundTrip Nested.swiftComponentTerm Nested.swiftComponent)
 ]
 
+/--
+The unit tests run `namesTests` to check `isSwiftIdentifier`, `localBase`, and `freshName`.
+-/
 def namesTests : List Test := [
   expect "Names: identifiers" (fun _ => [isSwiftIdentifier "value", isSwiftIdentifier "", isSwiftIdentifier "self",
     isSwiftIdentifier "9lives", isSwiftIdentifier "has space"]) [true, false, false, false, false],
@@ -128,6 +175,9 @@ def namesTests : List Test := [
     freshName ["count", "count2"] "count"]) ["count", "count2", "count3"]
 ]
 
+/--
+The unit tests run `encodeTests` to check `Encode` on `Option`, `Except`, `Unit`, pairs, and lists.
+-/
 def encodeTests : List Test := [
   expect "Encode: optional values" (fun _ => [encode (some 1), encode (none : Option Nat)])
     [.enumCase "some" [.integer 1], .enumCase "none" []],
@@ -137,6 +187,9 @@ def encodeTests : List Test := [
     [.tuple [], .tuple [.boolean true, .string "text"], .array [.integer 1, .integer 2]]
 ]
 
+/--
+The unit tests pass `selector` to `filterMapped` to trigger `false`, non-Boolean, `.thrown`, `.trapped`, `.stuck`, and `true` branches.
+-/
 def selector : Nat → Outcome Value
   | 0 => .completed (.boolean false)
   | 1 => .completed (.integer 1)
@@ -145,6 +198,9 @@ def selector : Nat → Outcome Value
   | 4 => .stuck "stuck"
   | _ => .completed (.boolean true)
 
+/--
+The unit tests run `filterTests` to exercise every branch of `Transpiler.filterMapped` and `Transpiler.separated []`.
+-/
 def filterTests : List Test := [
   expect "Lemmas: filterMapped keeps and drops" (fun _ => filterMapped selector .integer [5, 0, 6])
     (.completed [.integer 5, .integer 6]),
@@ -160,24 +216,45 @@ def filterTests : List Test := [
   expect "Component: separated declarations" (fun _ => (separated []).length) 0
 ]
 
+/--
+The unit tests pass `context` (`SampleCore<Element>`) to `Term.toExpr` and `Term.toStatements`.
+-/
 def context : Context :=
   { swiftName := "SampleCore", parameters := ["Element"] }
 
+/--
+The unit tests call `expression` to translate one `Term` with `Term.toExpr` and print it or return `"error: ..."`.
+-/
 def expression (term : Term) : String :=
   describeResult ((term.toExpr context).map (Expr.print 0))
 
+/--
+The unit tests call `statements` to translate one `Term` with `Term.toStatements` and print the statements or return `"error: ..."`.
+-/
 def statements (term : Term) : String :=
   describeResult ((term.toStatements context).map (Stmt.printLines 0))
 
+/--
+The unit tests use `anyFilter` as a minimal `.filter` term to test `Term.containsFilter` recursion.
+-/
 def anyFilter : Term :=
   .filter "element" (.boolean true) (.reference "elements")
 
+/--
+The unit tests use `body` (`.reference "result"`) as the arm body inside `listMatch` tests.
+-/
 def body : Term :=
   .reference "result"
 
+/--
+The unit tests call `listMatch` to translate a single-discriminant list match on `"elements"`.
+-/
 def listMatch (alternatives : List Alternative) : String :=
   statements (.matchTerm [.reference "elements"] alternatives)
 
+/--
+The unit tests run `translateTests` to cover `Transpiler.Translate` error cases, parenthesization, `Sendable` parameter collection, and list-match lowering.
+-/
 def translateTests : List Test := [
   expect "Translate: Except with a concrete error type is rejected"
     (fun _ => describeResult ((TypeTerm.except .string .boolean).toSwift context |>.map Ty.print))
@@ -231,6 +308,9 @@ def translateTests : List Test := [
       "error: a match on a list must have exactly one discriminant"]
 ]
 
+/--
+The test suite runs `Tests.Transpiler.Units.tests` to combine all six transpiler unit test groups into `Tests.all`.
+-/
 def tests : List Test :=
   denotationTests ++ roundTripTests ++ namesTests ++ encodeTests ++ filterTests ++ translateTests
 

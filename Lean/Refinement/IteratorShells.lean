@@ -8,26 +8,57 @@ import Operators.AsyncSingleSequence.Theorems
 import Operators.AsyncPairwiseSequence.Theorems
 import Operators.UnwrapResultSequence.Theorems
 
+/-!
+# Concrete Iterator Shell Refinements
+
+In this file, we instantiate `Refinement.IteratorDriver` for all four generated `AsyncSequence` shells.
+Each theorem combines the component's `swift_validation` theorem, its `PullsAtMost` theorem, and its `IteratorShell` definition to prove end-to-end equivalence between `Iterator.next(isolation:)` and `Primitives.callNext`.
+
+Main laws:
+- `finishedSequence_next_refines_callNext`: `FinishedSequence.Iterator.next(isolation:)` completes in at most 0 pulls (`loopLimit ≥ 1`).
+- `asyncSingleSequence_next_refines_callNext`: `AsyncSingleSequence.Iterator.next(isolation:)` completes in at most 0 pulls (`loopLimit ≥ 1`).
+- `asyncPairwiseSequence_next_refines_callNext`: `AsyncPairwiseSequence.Iterator.next(isolation:)` completes in at most 1 pull (`loopLimit ≥ 2`).
+- `unwrapResultSequence_next_refines_callNext`: `UnwrapResultSequence.Iterator.next(isolation:)` completes in at most 1 pull (`loopLimit ≥ 2`).
+-/
+
 open Swift Transpiler Primitives Shells
 
 namespace Refinement
 
+/--
+The refinement proof builds `finishedSequenceProgram` with `FinishedSequenceCore.transition` bound to its validated denotation and loop bound `loopLimit`.
+-/
 def finishedSequenceProgram (loopLimit : Nat) : Program :=
   { functions := [("FinishedSequenceCore.transition", FinishedSequence.transition.swiftDenotation)],
     loopLimit := loopLimit }
 
+/--
+The refinement proof builds `asyncSingleSequenceProgram` with `AsyncSingleSequenceCore.transition` bound to its validated denotation and loop bound `loopLimit`.
+-/
 def asyncSingleSequenceProgram (loopLimit : Nat) : Program :=
   { functions := [("AsyncSingleSequenceCore.transition", AsyncSingleSequence.transition.swiftDenotation)],
     loopLimit := loopLimit }
 
+/--
+The refinement proof builds `asyncPairwiseSequenceProgram` with `AsyncPairwiseSequenceCore.transition` bound to its validated denotation and loop bound `loopLimit`.
+-/
 def asyncPairwiseSequenceProgram (loopLimit : Nat) : Program :=
   { functions := [("AsyncPairwiseSequenceCore.transition", AsyncPairwiseSequence.transition.swiftDenotation)],
     loopLimit := loopLimit }
 
+/--
+The refinement proof builds `unwrapResultSequenceProgram` with `UnwrapResultSequenceCore.transition` bound to its validated denotation and loop bound `loopLimit`.
+-/
 def unwrapResultSequenceProgram (loopLimit : Nat) : Program :=
   { functions := [("UnwrapResultSequenceCore.transition", UnwrapResultSequence.transition.swiftDenotation)],
     loopLimit := loopLimit }
 
+/--
+We prove that generated `FinishedSequence.Iterator.next(isolation:)` completes with `nil` in 0 pulls and matches `callNext FinishedSequence.transition 0`.
+
+For a Swift engineer, this theorem guarantees that `FinishedSequence` always finishes immediately without looping or trapping.
+The theorem assumes `Swift.Interpreter` sequential semantics and `1 ≤ loopLimit`.
+-/
 theorem finishedSequence_next_refines_callNext {UpstreamFailure : Type} [Encode UpstreamFailure] (loopLimit : Nat)
     (enough : 1 ≤ loopLimit) (machine : Machine) (actor : Value) (identifier : Nat) (state : FinishedSequence.State) :
     ∃ result finalState finalUpstream pulls,
@@ -43,6 +74,12 @@ theorem finishedSequence_next_refines_callNext {UpstreamFailure : Type} [Encode 
     (fun _ _ output _ _ => output.elim) (fun _ _ error _ _ => error.elim) rfl 0 enough state
     (FinishedSequence.pullsAtMost_zero .next state)
 
+/--
+We prove that generated `AsyncSingleSequence.Iterator.next(isolation:)` completes in 0 pulls and matches `callNext AsyncSingleSequence.transition 0`.
+
+For a Swift engineer, this theorem guarantees that `AsyncSingleSequence` emits its single element once and returns `nil` on every later call.
+The theorem assumes `Swift.Interpreter` sequential semantics and `1 ≤ loopLimit`.
+-/
 theorem asyncSingleSequence_next_refines_callNext {Element UpstreamFailure : Type} [Encode Element]
     [Encode UpstreamFailure] (loopLimit : Nat) (enough : 1 ≤ loopLimit) (machine : Machine) (actor : Value)
     (identifier : Nat) (state : AsyncSingleSequence.State Element) :
@@ -59,6 +96,12 @@ theorem asyncSingleSequence_next_refines_callNext {Element UpstreamFailure : Typ
     (fun _ _ _ _ _ => rfl) (fun _ _ error _ _ => error.elim) rfl 0 enough state
     (AsyncSingleSequence.pullsAtMost_zero .next state)
 
+/--
+We prove that generated `AsyncPairwiseSequence.Iterator.next(isolation:)` completes in at most 1 upstream pull and matches `callNext AsyncPairwiseSequence.transition 1`.
+
+For a Swift engineer, this theorem guarantees that `AsyncPairwiseSequence` emits the exact `(previous, current)` pairs, propagates upstream failures, and never hangs on any upstream script.
+The theorem assumes `Swift.Interpreter` sequential semantics, `2 ≤ loopLimit`, and trusted Swift `await` suspension on `base.next(isolation:)`.
+-/
 theorem asyncPairwiseSequence_next_refines_callNext {Element UpstreamFailure : Type} [Encode Element]
     [Encode UpstreamFailure] (loopLimit : Nat) (enough : 2 ≤ loopLimit) (machine : Machine) (actor : Value)
     (identifier : Nat) (state : AsyncPairwiseSequence.State Element)
@@ -75,6 +118,12 @@ theorem asyncPairwiseSequence_next_refines_callNext {Element UpstreamFailure : T
     (fun _ _ _ _ _ => rfl) (fun _ _ error _ _ => error.elim) _ rfl (by decide) 1 enough state
     (AsyncPairwiseSequence.pullsAtMost_one state) upstream
 
+/--
+We prove that generated `UnwrapResultSequence.Iterator.next(isolation:)` completes in at most 1 upstream pull and matches `callNext UnwrapResultSequence.transition 1`.
+
+For a Swift engineer, this theorem guarantees that `UnwrapResultSequence` unwraps `.success` elements, throws `.failure` errors, finishes permanently afterward, and never hangs.
+The theorem assumes `Swift.Interpreter` sequential semantics, `2 ≤ loopLimit`, and trusted Swift `await` suspension on `upstream.next(isolation:)`.
+-/
 theorem unwrapResultSequence_next_refines_callNext {Success Failure UpstreamFailure : Type} [Encode Success]
     [Encode Failure] [Encode UpstreamFailure] (loopLimit : Nat) (enough : 2 ≤ loopLimit) (machine : Machine)
     (actor : Value) (identifier : Nat) (state : UnwrapResultSequence.State Success Failure)

@@ -2,10 +2,24 @@ import Tests.Framework
 import Swift.Printer
 import Swift.Shorthand
 
+/-!
+# Swift Printer Unit Tests
+
+In this file, we define targeted unit tests for `Swift.Printer` branches that the generated Swift files do not cover on their own.
+The tests cover function types, typed `let` bindings, standalone blank lines, and `if` without `else`.
+They also cover trailing closures with arguments, `guard case`, inline `switch` cases, and unlabeled parameters.
+
+Main definitions:
+- `Tests.Printer.tests`: list of unit tests added to `Tests.all`.
+-/
+
 open Swift
 
 namespace Tests.Printer
 
+/--
+The test suite runs `Tests.Printer.tests` to verify `Swift.Printer` formatting edge cases and keep 100% branch coverage on `Swift.Printer`.
+-/
 def tests : List Test := [
   expect "Printer: a synchronous non-throwing function type"
     (fun _ => Ty.print (.function ["Int"] false .never "Void")) "(Int) -> Void",

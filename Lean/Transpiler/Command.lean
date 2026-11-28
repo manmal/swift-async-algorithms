@@ -5,15 +5,38 @@ import Transpiler.Reify
 import Transpiler.Tactic
 import Transpiler.Translate
 
+/-!
+# Transpiler Commands (`derive_swift` and `certify_swift`)
+
+In this file, we define the `derive_swift` and `certify_swift` commands that drive reification, translation, proof generation, and certification.
+Together with `Transpiler.Component`, these commands enforce the rule "no proof, no Swift".
+For every derived function, `derive_swift` builds a `swiftValidation` proposition and proves `<fn>.swift_validation` with `swift_validation`, unless the caller lists the function under `manual [...]`.
+When any function is manual, `derive_swift` omits `swiftComponent` until the author proves `<fn>.swift_validation` and calls `certify_swift`, which checks every proof before it builds `swiftComponent`.
+
+Main definitions:
+- `reifyComponent`: reifies an ordered list of Lean structures, inductive types, and functions under one namespace.
+- `encodeInstance`, `validationProposition`, and `certify`: generate `Encode` instances, validation statements, and the certified `Transpiler.Component`.
+- `deriveSwift` and `certifySwift`: custom command syntax and elaborators.
+-/
+
 open Lean Elab Command Meta
 
 namespace Transpiler
 
+/--
+The command elaborator uses `DeclarationKind` to classify each requested Lean name as a structure, non-structure inductive, or function definition.
+-/
 inductive DeclarationKind where
+  /-- A Lean `structure` declaration. -/
   | structureType
+  /-- A non-structure Lean `inductive` declaration. -/
   | inductiveType
+  /-- A Lean `def` function declaration. -/
   | function
 
+/--
+The command elaborator calls `declarationKind` to inspect `name` in the environment and reject unknown or unsupported declaration forms.
+-/
 def declarationKind (name : Name) : MetaM DeclarationKind := do
   match (← getEnv).find? name with
   | some (.inductInfo _) =>
@@ -22,6 +45,9 @@ def declarationKind (name : Name) : MetaM DeclarationKind := do
   | some _ => throwError "{name} is not a structure, an inductive type, or a definition"
   | none => throwError "unknown declaration {name}"
 
+/--
+The command elaborator calls `typeParameterNames` to read and validate the leading `Type` parameter names of `name`.
+-/
 def typeParameterNames (name : Name) : MetaM (List String) := do
   let information ← getConstInfo name
   let explicit := !(← declarationKind name) matches .function
@@ -32,6 +58,12 @@ def typeParameterNames (name : Name) : MetaM (List String) := do
       requireIdentifier name "type parameter"
       return name
 
+/--
+The command elaborator calls `reifyComponent` to reify all listed declarations in `namespaceName` in order.
+
+The component adopts the generic parameter list of the declaration with the largest leading type-parameter count.
+Later declarations in `names` can reference earlier types and functions recorded in `Known`.
+-/
 def reifyComponent (namespaceName : Name) (swiftName : String) (names : List Name) :
     MetaM (ComponentTerm × Known) := do
   requireIdentifier swiftName "component"
@@ -58,17 +90,32 @@ def reifyComponent (namespaceName : Name) (swiftName : String) (names : List Nam
       declarations := declarations.push (.function function)
   return ({ swiftName, parameters := parameterNames, declarations := declarations.toList }, known)
 
+/--
+The command elaborator calls `addData` to register and compile a quoted definition with `.abbrev` reducibility hints so `swift_validation` can unfold it directly.
+-/
 def addData (name : Name) (type : Expr) (value : Expr) : CoreM Unit :=
   addAndCompile (.defnDecl { name, levelParams := [], type, value, hints := .abbrev, safety := .safe })
 
+/--
+The command elaborator calls `elaborateSource` to parse and elaborate a generated Lean command string in the current environment.
+-/
 def elaborateSource (source : String) : CommandElabM Unit := do
   match Parser.runParserCategory (← getEnv) `command source with
   | .ok syntaxTree => elabCommand syntaxTree
   | .error message => throwError "derive_swift: cannot parse the generated command{indentD source}\n{message}"
 
+/--
+The command elaborator calls `quoted` to format a Lean `String` as an escaped Lean string literal for generated command text.
+-/
 def quoted (text : String) : String :=
   (repr text).pretty
 
+/--
+The command elaborator calls `encodeInstance` to generate and register a `Transpiler.Encode` instance for a derived structure or inductive type.
+
+Structures encode to `Swift.Value.record` in field declaration order.
+Inductive types encode each constructor to `Swift.Value.enumCase` with encoded payload fields, or eliminate vacuously if the type has zero constructors.
+-/
 def encodeInstance (known : Known) (own : OwnType) : CommandElabM Unit := do
   let parameters := known.parameterNames.take own.arity
   let binders := String.join (parameters.map fun parameter => s!"\{{parameter} : Type} ") ++
@@ -94,6 +141,11 @@ def encodeInstance (known : Known) (own : OwnType) : CommandElabM Unit := do
         s!"Swift.Value.enumCase {quoted (lastComponent constructorName)} [{", ".intercalate encoded}]"
     elaborateSource s!"{header} ⟨fun value => match value with {" ".intercalate alternatives}⟩"
 
+/--
+The command elaborator calls `validationProposition` to construct the `Decl → Prop` validation predicate for `function` against `program`.
+
+For every choice of type parameters, `Encode` instances, and arguments, the proposition asserts that `Swift.denoteFunction program declaration` on encoded arguments equals `.completed (encode (function ...))`.
+-/
 def validationProposition (function : OwnFunction) (program : Name) : MetaM Expr := do
   let information ← getConstInfo function.leanName
   withLocalDeclD `declaration (mkConst ``Swift.Decl) fun declaration => do
@@ -112,11 +164,17 @@ def validationProposition (function : OwnFunction) (program : Name) : MetaM Expr
           mkForallFVars (typeVariables ++ instances ++ arguments) (← mkEq lhs rhs)
     mkLambdaFVars #[declaration] proposition
 
+/--
+The command elaborator calls `foreignCallees` to find every already-derived foreign function constant referenced by `name`.
+-/
 def foreignCallees (name : Name) : MetaM (List (ComponentEntry × FunctionEntry)) := do
   let environment ← getEnv
   let used := (← getConstInfo name).value!.getUsedConstants
   return used.toList.filterMap (findForeignFunction? environment)
 
+/--
+The command elaborator calls `certify` to verify that every function in `entry` has a `<fn>.swift_validation` theorem and then define `<namespace>.swiftComponent`.
+-/
 def certify (entry : ComponentEntry) : CommandElabM Unit := do
   let namespaceName := entry.namespaceName
   let types := entry.types.map fun type => (type.leanName ++ `swiftDeclaration).toString
@@ -132,11 +190,21 @@ def certify (entry : ComponentEntry) : CommandElabM Unit := do
     s!"types := [{", ".intercalate types}], functions := [{", ".intercalate functions}], " ++
     s!"conformances := {(namespaceName ++ `swiftConformances).toString} }")
 
+/--
+You write `derive_swift Namespace as "SwiftCore" [Type1, ..., fn1, ...] [manual [fn]]` to derive Swift declarations, `Encode` instances, and validation proofs for one component.
+-/
 syntax (name := deriveSwift) "derive_swift " ident " as " str " [" ident,* "]"
   (" manual " "[" ident,* "]")? : command
 
+/--
+You write `certify_swift Namespace` after manual `swift_validation` proofs to assemble the proof-carrying `Namespace.swiftComponent`.
+-/
 syntax (name := certifySwift) "certify_swift " ident : command
 
+/--
+The command elaborator runs `elaborateDeriveSwift` on `derive_swift` to reify, translate, generate `Encode` instances and validation proofs, and register the component.
+If no function is manual, the elaborator certifies the component right away.
+-/
 @[command_elab deriveSwift]
 def elaborateDeriveSwift : CommandElab := fun syntaxTree => do
   match syntaxTree with
@@ -210,6 +278,9 @@ def elaborateDeriveSwift : CommandElab := fun syntaxTree => do
       certify entry
   | _ => throwUnsupportedSyntax
 
+/--
+The command elaborator runs `elaborateCertifySwift` on `certify_swift` to look up the registered component and invoke `certify`.
+-/
 @[command_elab certifySwift]
 def elaborateCertifySwift : CommandElab := fun syntaxTree => do
   match syntaxTree with

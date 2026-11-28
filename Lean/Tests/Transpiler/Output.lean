@@ -1,8 +1,21 @@
 import Tests.Framework
 import Tests.Transpiler.Samples
 
+/-!
+# Transpiler Golden Output Tests
+
+In this file, we compare the printed Swift source of every sample component in `Tests.Transpiler.Samples` against its golden file in `Tests/Transpiler/Expected/*.swift`.
+The suite also checks `Component.sourceFile` path and declaration count on `Manual.swiftComponent`.
+
+Main definitions:
+- `Tests.Transpiler.Output.tests`: list of golden-file comparison tests included in `Tests.all`.
+-/
+
 namespace Tests.Transpiler.Output
 
+/--
+The test suite runs `Tests.Transpiler.Output.tests` to check all six sample core components against `Expected/*.swift` and verify `Component.sourceFile`.
+-/
 def tests : List Test := [
   expect "Transpiler: BufferCore.swift" (fun _ => Buffer.swiftComponent.print)
     (include_str "Expected/BufferCore.swift"),
