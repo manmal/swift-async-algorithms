@@ -34,6 +34,13 @@ let availabilityMacros: [SwiftSetting] = [
 
 let package = Package(
   name: "swift-async-algorithms",
+  platforms: [
+    .macOS(.v15),
+    .iOS(.v18),
+    .tvOS(.v18),
+    .watchOS(.v11),
+    .visionOS(.v2),
+  ],
   products: [
     .library(name: "AsyncAlgorithms", targets: ["AsyncAlgorithms"]),
     .library(name: "AsyncStreaming", targets: ["AsyncStreaming"]),
@@ -161,6 +168,14 @@ let package = Package(
     ),
   ]
 )
+
+#if canImport(Darwin)
+package.products.append(.library(name: "TranspiledAsyncAlgorithms", targets: ["TranspiledAsyncAlgorithms"]))
+package.targets.append(.target(name: "TranspiledAsyncAlgorithms"))
+package.targets.append(
+  .testTarget(name: "TranspiledAsyncAlgorithmsTests", dependencies: ["TranspiledAsyncAlgorithms"])
+)
+#endif
 
 if Context.environment["SWIFTCI_USE_LOCAL_DEPS"] == nil {
   package.dependencies += [

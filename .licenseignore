@@ -38,3 +38,6 @@ dev/git.commit.template
 **/*.pem
 *.der
 **/*.der
+Lean/*
+Sources/TranspiledAsyncAlgorithms/*
+Tests/TranspiledAsyncAlgorithmsTests/*
