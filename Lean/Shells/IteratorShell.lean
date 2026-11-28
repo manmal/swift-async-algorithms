@@ -70,16 +70,20 @@ def IteratorShell.cases (shell : IteratorShell) : List SwitchCase :=
     ++ (if shell.fails then [caseLines [.enumCase "fail" [.valueBinding "failure"]] [.throwStatement "failure"]] else [])
     ++ [caseLines [.enumCase "pull" []] [.assignment "event" (call (.implicitMember "pulled") [shell.pulled])]]
 
+def IteratorShell.loopBody (shell : IteratorShell) : List Stmt :=
+  transitionStatements shell.core ++ [.switchStatement (.member "step" "0") shell.cases]
+
+def IteratorShell.nextBody (shell : IteratorShell) : List Stmt := [
+  .binding .varKeyword "event" none (.member (.typeReference (.member shell.event "IteratorEvent")) "next"),
+  .whileStatement (.expression (.literal (.boolean true))) shell.loopBody
+]
+
 def IteratorShell.next (shell : IteratorShell) : Decl :=
   .function
     { modifiers := ["public", "mutating"], name := .function "next",
       parameters := [{ label := some "isolation", name := "actor", type := .isolated (.optional (.existential "Actor")) }],
       isAsync := true, throws := failureThrows shell.failure, result := some (.optional shell.element) }
-    (.lines [
-      .binding .varKeyword "event" none (.member (.typeReference (.member shell.event "IteratorEvent")) "next"),
-      .whileStatement (.expression (.literal (.boolean true)))
-        (transitionStatements shell.core ++ [.switchStatement (.member "step" "0") shell.cases])
-    ])
+    (.lines shell.nextBody)
 
 def IteratorShell.nextWithoutIsolation (shell : IteratorShell) : Decl :=
   .function

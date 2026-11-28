@@ -37,7 +37,7 @@ public final class CancellableContinuation<Success: Sendable>: Sendable {
       return false
     case .resume(.returning(let raw, let value)):
       raw.resume(returning: value)
-      return true
+      return false
     case .resume(.throwing(let raw)):
       raw.resume(throwing: CancellationError())
       return false

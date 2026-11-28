@@ -17,17 +17,13 @@ def ContinuationShell.waitForRaw : Expr :=
   callWithTrailingClosure "withCheckedThrowingContinuation" []
     (.mk (.parameters ["raw"]) (.inline (.expression (call "send" [call (.implicitMember "wait") ["raw"]]))))
 
-def ContinuationShell.send (shell : ContinuationShell) : Decl :=
-  .function
-    { attributes := ["discardableResult"], name := .function "send",
-      parameters := [{ label := some "_", name := "event", type := .member "Core" "Event" }], result := some "Bool" }
-    (.lines [
+def ContinuationShell.sendBody (shell : ContinuationShell) : List Stmt := [
       .binding .letKeyword "action" none (lockedTransition "Core"),
       .switchStatement "action" [
         caseLines [.enumCase "nothing" []] [.returnStatement (.literal (.boolean false))],
         caseLines [.enumCase "resume" [.enumCase "returning" [.valueBinding "raw", .valueBinding "value"]]] [
           .expression (call (.member "raw" "resume") [labeled "returning" "value"]),
-          .returnStatement (.literal (.boolean true))
+          .returnStatement (.literal (.boolean false))
         ],
         caseLines [.enumCase "resume" [.enumCase "throwing" [.valueBinding "raw"]]] [
           .expression (call (.member "raw" "resume") [labeled "throwing" shell.cancellationError]),
@@ -40,7 +36,23 @@ def ContinuationShell.send (shell : ContinuationShell) : Decl :=
         ],
         caseLines [.enumCase "trap" [.valueBinding "message"]] [.expression (call "preconditionFailure" ["message"])]
       ]
-    ])
+    ]
+
+def ContinuationShell.send (shell : ContinuationShell) : Decl :=
+  .function
+    { attributes := ["discardableResult"], name := .function "send",
+      parameters := [{ label := some "_", name := "event", type := .member "Core" "Event" }], result := some "Bool" }
+    (.lines shell.sendBody)
+
+def ContinuationShell.resumeBody : List Stmt :=
+  [.expression (call "send" [call (.implicitMember "resume") ["value"]])]
+
+def ContinuationShell.resumeDeclaration (shell : ContinuationShell) : Decl :=
+  .function
+    { attributes := ["discardableResult"], modifiers := ["public"], name := .function "resume",
+      parameters := [{ label := some "returning", name := "value", type := shell.success }],
+      result := some "Bool" }
+    (.lines ContinuationShell.resumeBody)
 
 def ContinuationShell.sourceFile (shell : ContinuationShell) : SourceFile :=
   generated {
@@ -67,11 +79,7 @@ def ContinuationShell.sourceFile (shell : ContinuationShell) : SourceFile :=
                 (.tryOperator .propagate (.awaitOperator ContinuationShell.waitForRaw)))))),
               labeled "onCancel" (.closure (.mk .none (.inline (.expression (call "send" [Argument.mk none (.implicitMember "cancel")])))))
             ])))]),
-          .function
-            { attributes := ["discardableResult"], modifiers := ["public"], name := .function "resume",
-              parameters := [{ label := some "returning", name := "value", type := shell.success }],
-              result := some "Bool" }
-            (.lines [.expression (call "send" [call (.implicitMember "resume") ["value"]])]),
+          shell.resumeDeclaration,
           shell.send
         ].intersperse .blankLine)
     ]

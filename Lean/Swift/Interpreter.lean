@@ -51,12 +51,6 @@ inductive Flow where
   | continued
   deriving BEq, Repr
 
-structure Program where
-  classes : List (String × Value) := []
-  values : List (String × Value) := []
-  functions : List (String × (List Value → Outcome Value)) := []
-  loopLimit : Nat := 0
-
 structure Machine where
   locals : List (String × Value) := []
   heap : Nat → Value := fun _ => .unit
@@ -64,12 +58,22 @@ structure Machine where
   iterators : Nat → AsyncIterator Value Value := fun _ => { script := fun _ => .finished }
   resumptions : List Resumption := []
 
+abbrev Evaluation (Result : Type) :=
+  Outcome Result × Machine
+
+abbrev MethodDenotation :=
+  Value → List (Option String × Value) → Machine → Evaluation Value
+
+structure Program where
+  classes : List (String × Value) := []
+  values : List (String × Value) := []
+  functions : List (String × (List Value → Outcome Value)) := []
+  methods : List (String × MethodDenotation) := []
+  loopLimit : Nat := 0
+
 structure Place where
   root : String
   fields : List String
-
-abbrev Evaluation (Result : Type) :=
-  Outcome Result × Machine
 
 instrumented
 def andThen {First Second : Type} (evaluation : Evaluation First)
@@ -167,9 +171,10 @@ def store (place : Place) (value : Value) (result : Value) (machine : Machine) :
 
 instrumented
 def assign (target : Expr) (value : Value) (machine : Machine) : Evaluation Flow :=
-  match target.place with
-  | some place => andThen (store place value .unit machine) fun _ machine => (.completed .next, machine)
-  | none => (.stuck "the assignment target is not a place", machine)
+  match target, target.place with
+  | .identifier "_", _ => (.completed .next, machine)
+  | _, some place => andThen (store place value .unit machine) fun _ machine => (.completed .next, machine)
+  | _, none => (.stuck "the assignment target is not a place", machine)
 
 instrumented
 def Literal.value : Literal → Value
@@ -220,14 +225,16 @@ def applyBinaryOperator (operator : String) (lhs rhs : Value) : Outcome Value :=
   | "+", .array lhs, .array rhs => .completed (.array (lhs ++ rhs))
   | _, _, _ => .stuck "unsupported binary operator"
 
+def allocate (object : Value) (machine : Machine) : Evaluation Value :=
+  (.completed (.reference machine.nextAddress),
+    { machine with
+      heap := fun address => if address = machine.nextAddress then object else machine.heap address
+      nextAddress := machine.nextAddress + 1 })
+
 instrumented
 def construct (program : Program) (name : String) (machine : Machine) : Evaluation Value :=
   match program.classes.lookup name, program.values.lookup name with
-  | some object, _ =>
-    (.completed (.reference machine.nextAddress),
-      { machine with
-        heap := fun address => if address = machine.nextAddress then object else machine.heap address
-        nextAddress := machine.nextAddress + 1 })
+  | some object, _ => allocate object machine
   | none, some value => (.completed value, machine)
   | none, none => (.stuck "unknown function", machine)
 
@@ -266,6 +273,23 @@ def buildInstance (arguments : List (Option String × Value)) (machine : Machine
   | none => (.stuck "an initializer argument has no label", machine)
 
 instrumented
+def instantiate (program : Program) (type : Ty) (arguments : List (Option String × Value)) (machine : Machine) :
+    Evaluation Value :=
+  match type, arguments with
+  | .named name _, [] =>
+    match program.classes.lookup name with
+    | some object => allocate object machine
+    | none => buildInstance [] machine
+  | _, _ => buildInstance arguments machine
+
+instrumented
+def callNamed (program : Program) (name : String) (arguments : List (Option String × Value)) (machine : Machine) :
+    Evaluation Value :=
+  match program.methods.lookup name, machine.locals.lookup "self" with
+  | some method, some receiver => method receiver arguments machine
+  | _, _ => callFunction program name (arguments.map (·.2)) machine
+
+instrumented
 def filterValues (test : Value → Outcome Value) : List Value → Outcome (List Value)
   | [] => .completed []
   | element :: rest =>
@@ -299,23 +323,28 @@ def storeAt (place : Option Place) (value : Value) (result : Value) (machine : M
   | none => (.stuck "the receiver is not a place", machine)
 
 instrumented
+instrumented
+def advanceIterator (identifier : Nat) (machine : Machine) : Evaluation Value :=
+  match (machine.iterators identifier).next with
+  | (.element value, advanced) =>
+    (.completed (.some value),
+      { machine with
+        iterators := fun other => if other = identifier then advanced else machine.iterators other })
+  | (.finished, advanced) =>
+    (.completed .none,
+      { machine with
+        iterators := fun other => if other = identifier then advanced else machine.iterators other })
+  | (.failure error, advanced) =>
+    (.thrown error,
+      { machine with
+        iterators := fun other => if other = identifier then advanced else machine.iterators other })
+
+instrumented
 def callMethod (place : Option Place) (receiver : Value) (method : String)
     (arguments : List (Option String × Value)) (machine : Machine) : Evaluation Value :=
   match method, receiver, arguments with
-  | "next", .iterator identifier, [] =>
-    match (machine.iterators identifier).next with
-    | (.element value, advanced) =>
-      (.completed (.some value),
-        { machine with
-          iterators := fun other => if other = identifier then advanced else machine.iterators other })
-    | (.finished, advanced) =>
-      (.completed .none,
-        { machine with
-          iterators := fun other => if other = identifier then advanced else machine.iterators other })
-    | (.failure error, advanced) =>
-      (.thrown error,
-        { machine with
-          iterators := fun other => if other = identifier then advanced else machine.iterators other })
+  | "next", .iterator identifier, [] => advanceIterator identifier machine
+  | "next", .iterator identifier, [(some "isolation", _)] => advanceIterator identifier machine
   | "insert", .array elements, [(none, value), (some "at", .integer index)] =>
     storeAt place (.array (elements.insertIdx index value)) .unit machine
   | "popLast", .array elements, [] =>
@@ -329,6 +358,29 @@ def callMethod (place : Option Place) (receiver : Value) (method : String)
     (.completed .unit, machine.resume (.throwing continuation error))
   | "dropFirst", .array elements, [] => (.completed (.array elements.tail), machine)
   | _, _, _ => (.stuck "unsupported method call", machine)
+
+instrumented
+def invokeMethod (program : Program) (place : Option Place) (receiver : Value) (method : String)
+    (arguments : List (Option String × Value)) (machine : Machine) : Evaluation Value :=
+  match receiver, program.methods.lookup method with
+  | .reference _, some denotation => denotation receiver arguments machine
+  | _, _ => callMethod place receiver method arguments machine
+
+def releaseLock (place : Option Place) (name : String) (result : Value) (outer : Machine) (machine : Machine) :
+    Evaluation Value :=
+  storeAt place ((machine.locals.lookup name).getD .unit) result (outer.leaveScope machine)
+
+instrumented
+def leaveLock (place : Option Place) (name : String) (outer : Machine) (evaluation : Evaluation Flow) :
+    Evaluation Value :=
+  match evaluation with
+  | (.completed (.returned result), machine) => releaseLock place name result outer machine
+  | (.completed .next, machine) => releaseLock place name .unit outer machine
+  | (.completed _, machine) => (.stuck "break or continue is outside of a loop", outer.leaveScope machine)
+  | (.thrown error, machine) =>
+    andThen (releaseLock place name .unit outer machine) fun _ machine => (.thrown error, machine)
+  | (.trapped message, machine) => (.trapped message, outer.leaveScope machine)
+  | (.stuck reason, machine) => (.stuck reason, outer.leaveScope machine)
 
 instrumented
 def isReference (address : Nat) : Value → Bool
@@ -402,6 +454,7 @@ mutual
 
 def evalExpr (program : Program) : Expr → Machine → Evaluation Value
   | .identifier name, machine => readPlace (.identifier name) machine
+  | .member (.typeReference _) name, machine => (.completed (.enumCase name []), machine)
   | .member base name, machine =>
     andThen (evalExpr program base machine) fun value machine => projectMember value name machine
   | .implicitMember name, machine => (.completed (.enumCase name []), machine)
@@ -412,16 +465,23 @@ def evalExpr (program : Program) : Expr → Machine → Evaluation Value
         (.completed (.enumCase name (values.map (·.2))), machine)
     | .identifier name, none =>
       andThen (evalArguments program arguments machine) fun values machine =>
-        callFunction program name (values.map (·.2)) machine
-    | .typeReference _, none =>
-      andThen (evalArguments program arguments machine) fun values machine => buildInstance values machine
+        callNamed program name values machine
+    | .typeReference type, none =>
+      andThen (evalArguments program arguments machine) fun values machine =>
+        instantiate program type values machine
     | .member (.typeReference type) name, none =>
       andThen (evalArguments program arguments machine) fun values machine =>
         callStatic program type name (values.map (·.2)) machine
     | .member receiver method, none =>
       andThen (evalArguments program arguments machine) fun values machine =>
         andThen (evalExpr program receiver machine) fun value machine =>
-          callMethod receiver.place value method values machine
+          invokeMethod program receiver.place value method values machine
+    | .member receiver "withLock", some (.mk (.parameters [name]) (.lines statements)) =>
+      match arguments with
+      | [] =>
+        andThen (evalExpr program receiver machine) fun value inner =>
+          leaveLock receiver.place name inner (execLines program statements (inner.bind name value))
+      | _ :: _ => (.stuck "withLock takes no arguments", machine)
     | .member receiver "filter",
         some (.mk (.parameters [name]) (.inline (.expression condition))) =>
       andThen (evalExpr program receiver machine) fun value machine =>
@@ -555,6 +615,19 @@ def runBody (program : Program) (body : Block) (machine : Machine) : Evaluation 
   match body with
   | .lines [.expression expression] => evalExpr program expression machine
   | body => finishBody (execBlock program body machine)
+
+def restoreLocals (caller : Machine) (evaluation : Evaluation Value) : Evaluation Value :=
+  (evaluation.1, { evaluation.2 with locals := caller.locals })
+
+instrumented
+def denoteMethod (program : Program) (declaration : Decl) : MethodDenotation := fun receiver arguments machine =>
+  match declaration with
+  | .function header body =>
+    if header.parameters.length == arguments.length then
+      restoreLocals machine (runBody program body
+        { machine with locals := (header.parameters.map (·.name)).zip (arguments.map (·.2)) ++ [("self", receiver)] })
+    else (.stuck "the number of arguments does not match the parameters", machine)
+  | _ => (.stuck "the declaration is not a function", machine)
 
 instrumented
 def denoteFunction (program : Program) (declaration : Decl) (arguments : List Value) : Outcome Value :=

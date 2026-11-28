@@ -80,7 +80,75 @@ def filterOver (elements : List Value) (condition : Expr) (machine : Machine := 
 def trueAfter (expression : Expr) : Expr :=
   .member (.tuple [boolean true, expression]) "0"
 
+def counterLock (statements : List Stmt) (arguments : List Argument := []) : Expr :=
+  .call (.member "counter" "withLock") arguments .sameLine (some (.mk (.parameters ["value"]) (.lines statements)))
+
+def counterMachine : Machine :=
+  withLocals [("counter", .integer 1)]
+
+def lockEvaluation (statements : List Stmt) (arguments : List Argument := []) : Evaluation Value :=
+  runBody {} (.lines [.returnStatement (counterLock statements arguments)]) counterMachine
+
+def valueMethod : Decl :=
+  .function { name := .function "value" } (.lines [.returnStatement "value"])
+
+def addMethod : Decl :=
+  .function { name := .function "add", parameters := [{ name := "amount", type := "Int" }] }
+    (.lines [.returnStatement (.binaryOperator "value" "+" "amount")])
+
+def methodProgram : Program :=
+  { methods := [("value", denoteMethod {} valueMethod), ("add", denoteMethod {} addMethod),
+      ("broken", denoteMethod {} .blankLine)] }
+
+def objectMachine : Machine :=
+  { locals := [("box", .reference 0), ("self", .reference 0)], heap := fun _ => .record [("value", .integer 4)],
+    nextAddress := 1 }
+
 def tests : List Test := [
+  expect "Interpreter: a member of a type is a payload-free enum case"
+    (fun _ => outcomeOf [.returnStatement (.member (.typeReference "Event") "next")])
+    (.completed (.enumCase "next" [])),
+  expect "Interpreter: next with an isolation argument advances the iterator"
+    (fun _ => outcomeOf [.returnStatement (call (.member "base" "next") [labeled "isolation" nilLiteral])] {}
+      iteratorMachine)
+    (.completed (.some (.integer 1))),
+  expect "Interpreter: an initializer of a class allocates an object, other initializers build values"
+    (fun _ => [outcomeOf [.binding .letKeyword "box" none (call (.typeReference "Box")),
+        .returnStatement (.tuple ["box", .member "box" "value"])] boxProgram,
+      outcomeOf [.returnStatement (call (.typeReference "State"))],
+      outcomeOf [.returnStatement (call (.typeReference (.array "Int")))]])
+    [.completed (.tuple [.reference 0, .integer 1]), .completed (.record []), .completed (.record [])],
+  expect "Interpreter: a bare call of a method runs it on self"
+    (fun _ => outcomeOf [.returnStatement (.tuple [call "value", call "add" [integer 3]])] methodProgram
+      objectMachine)
+    (.completed (.tuple [.integer 4, .integer 7])),
+  expect "Interpreter: a method call on an object runs the method of the program"
+    (fun _ => outcomeOf [.returnStatement (call (.member "box" "value"))] methodProgram objectMachine)
+    (.completed (.integer 4)),
+  expect "Interpreter: a method with the wrong number of arguments or without a function is stuck"
+    (fun _ => [outcomeOf [.returnStatement (call "add")] methodProgram objectMachine,
+      outcomeOf [.returnStatement (call "broken")] methodProgram objectMachine])
+    [.stuck "the number of arguments does not match the parameters", .stuck "the declaration is not a function"],
+  expect "Interpreter: withLock writes the closure parameter back and returns the closure result"
+    (fun _ => outcomeOf [
+      .binding .letKeyword "result" none (counterLock [.assignment "value" (integer 2), .returnStatement (integer 5)]),
+      .expression (counterLock [.assignment "value" (.binaryOperator "value" "+" (integer 1))]),
+      .returnStatement (.tuple ["result", "counter"])
+    ] {} counterMachine)
+    (.completed (.tuple [.integer 5, .integer 3])),
+  expect "Interpreter: withLock writes the closure parameter back when the closure throws"
+    (fun _ => let evaluation := lockEvaluation [.assignment "value" (integer 9), .throwStatement (text "failure")]
+      (evaluation.1, evaluation.2.locals.lookup "counter"))
+    (.thrown (.string "failure"), some (.integer 9)),
+  expect "Interpreter: withLock passes traps and stuck evaluations and rejects break, continue, and arguments"
+    (fun _ => [(lockEvaluation [.expression (call "preconditionFailure" [text "stop"])]).1,
+      (lockEvaluation [.returnStatement "missing"]).1, (lockEvaluation [.breakStatement]).1,
+      (lockEvaluation [.continueStatement]).1, (lockEvaluation [] [integer 1]).1])
+    [.trapped "stop", .stuck "cannot read the place", .stuck "break or continue is outside of a loop",
+      .stuck "break or continue is outside of a loop", .stuck "withLock takes no arguments"],
+  expect "Interpreter: an assignment to _ discards the value"
+    (fun _ => outcomeOf [.assignment "_" (integer 1), .returnStatement (integer 2)])
+    (.completed (.integer 2)),
   expect "Interpreter: an identifier that is not local reads a field of a self record"
     (fun _ => outcomeOf [.returnStatement "value"] {} (withLocals [("self", .record [("value", .integer 3)])]))
     (.completed (.integer 3)),
@@ -143,8 +211,8 @@ def tests : List Test := [
     (fun _ => outcomeOf [.returnStatement (.member (call "preconditionFailure" [text "stop"]) "count")])
     (.trapped "stop"),
   expect "Interpreter: a stuck evaluation passes through an enclosing expression"
-    (fun _ => outcomeOf [.returnStatement (.member (.typeReference "State") "count")])
-    (.stuck "a type is not a value"),
+    (fun _ => outcomeOf [.returnStatement (.member (.closure (.mk .none (.lines []))) "count")])
+    (.stuck "a closure is not a value"),
   expect "Interpreter: an assignment to a literal is stuck"
     (fun _ => outcomeOf [.assignment nilLiteral (integer 1)])
     (.stuck "the assignment target is not a place"),

@@ -1,15 +1,45 @@
 import Operators.AsyncMutex.Model
 import Primitives.LockedStateMachine.Theorems
 
+/-!
+# Async Mutex Theorems
+
+In this file, we prove the concurrent safety, FIFO queue-order, cancellation-race, and no-trap laws for `AsyncMutex`.
+The proofs instantiate `LockedStateMachine.Driver` with `AsyncMutex.component` and the client protocol `permitted`, where only the current holder can call `unlock`.
+A single inductive `Invariant` tracks lock ownership, waiter queue integrity, continuation consistency, and absence of traps across every reachable state.
+
+Main laws:
+- Mutual exclusion (`mutual_exclusion`, `at_most_one_owner`): at most one task holds the mutex or owns an in-flight handoff at any time.
+- Lock conservation (`locked_exactly_when_held_or_handoff_in_flight`, `unlocked_mutex_has_no_waiters`): `isLocked` is `true` if and only if one task owns the mutex, and an unlocked mutex has no waiters.
+- FIFO queue order (`queue_identifiers_increase_from_oldest`, `unlock_resumes_oldest_waiter`, `waiter_joins_at_the_end`, `cancellation_removes_exactly_that_waiter`): waiters enter at the tail with strictly ordered identifiers and leave from the head on `unlock`.
+- Race resolution (`grant_is_never_revoked`, `cancellation_is_never_overturned`, `refused_handoff_passes_on`): once a handoff commits, cancellation cannot overturn it. Once cancellation wins, the waiter fails and `unlock` passes ownership to the next waiter.
+- No traps or continuation misuse (`no_task_traps`, `transition_never_traps`, `raw_continuation_resumed_at_most_once`): under `permitted`, no task ever traps or double-resumes a raw continuation.
+-/
+
 namespace AsyncMutex
 
 open LockedStateMachine
 
+/--
+You use `MutexSystem` as shorthand for the concurrent driver `System` instantiated with `AsyncMutex`.
+-/
 abbrev MutexSystem := System (State Nat) (Event Nat) Bool (Failure Nat) (Context Nat)
+/--
+You use `MutexPhase` as shorthand for the driver `Phase` specialized to `AsyncMutex` events and contexts.
+-/
 abbrev MutexPhase := Phase (Event Nat) (Context Nat)
+/--
+You use `MutexTask` as shorthand for the driver `Task` specialized to `AsyncMutex`.
+-/
 abbrev MutexTask := Task (Event Nat) Bool (Failure Nat) (Context Nat)
+/--
+You use `MutexContinuation` as shorthand for `CancellableContinuation.State Nat Unit`, where `Nat` is the waiter task index.
+-/
 abbrev MutexContinuation := CancellableContinuation.State Nat Unit
 
+/--
+The driver uses `component` to wire `AsyncMutex.transition` and its feedback-event constructors into `LockedStateMachine`.
+-/
 def component : Component (State Nat) (Event Nat) Bool (Failure Nat) (Context Nat) where
   initial := {}
   transition := transition
@@ -17,6 +47,11 @@ def component : Component (State Nat) (Event Nat) Bool (Failure Nat) (Context Na
   waited := .waited
   resumed := .resumed
 
+/--
+You use `holdsAfter` to read a task's completion history (newest first) and check whether the task currently holds the mutex.
+
+A completed `lock` or `tryLock` that returned `true` grants ownership, a completed `unlock` ends ownership, and failed or `false` calls preserve prior ownership.
+-/
 def holdsAfter : List (Option (Event Nat) × Completion Bool (Failure Nat)) → Bool
   | [] => false
   | (some (.lock _), .returned true) :: _ => true
@@ -24,16 +59,25 @@ def holdsAfter : List (Option (Event Nat) × Completion Bool (Failure Nat)) → 
   | (some .unlock, _) :: _ => false
   | _ :: rest => holdsAfter rest
 
+/--
+You use `isReleasing` to check whether a task is currently in the `.resuming` or `.running (.resumed ...)` part of an `unlock` handoff.
+-/
 def isReleasing : MutexPhase → Bool
   | .resuming _ _ => true
   | .running (.resumed _ _ _) => true
   | _ => false
 
+/--
+You use `carriesHandoff` to check whether an unlocker currently carries an in-flight mutex handoff (before `resume` succeeds).
+-/
 def carriesHandoff : MutexPhase → Bool
   | .resuming _ _ => true
   | .running (.resumed _ false _) => true
   | _ => false
 
+/--
+You use `waiterHandle` to extract the continuation handle attached to a task during the waiter lifecycle (`.created`, `.entering`, `.suspended`, or `.waited`).
+-/
 def waiterHandle : MutexPhase → Option Nat
   | .running (.created handle _) => some handle
   | .entering handle _ _ => some handle
@@ -41,12 +85,18 @@ def waiterHandle : MutexPhase → Option Nat
   | .running (.waited handle _ _) => some handle
   | _ => none
 
+/--
+You use `queuedIdentifier` to extract the queue waiter identifier attached to a task once `enqueue` puts it in `.entering`, `.suspended`, or `.waited`.
+-/
 def queuedIdentifier : MutexPhase → Option Nat
   | .entering _ _ (.queued identifier) => some identifier
   | .suspended _ _ (.queued identifier) _ => some identifier
   | .running (.waited _ _ (.queued identifier)) => some identifier
   | _ => none
 
+/--
+You use `pendingWait` to check that a waiter phase and continuation state still have no `resume` arrival (`.idle`, `.waiting`, or canceled before resume).
+-/
 def pendingWait (task : Nat) : MutexPhase → MutexContinuation → Bool
   | .entering _ _ _, .idle => true
   | .entering _ _ _, .cancelled => true
@@ -55,41 +105,68 @@ def pendingWait (task : Nat) : MutexPhase → MutexContinuation → Bool
   | .running (.waited _ .cancelled _), .thrown => true
   | _, _ => false
 
+/--
+You use `grantedWait` to check that a waiter phase and continuation state agree on a committed handoff (`.resumed` or `.delivered`).
+-/
 def grantedWait : MutexPhase → MutexContinuation → Bool
   | .entering _ _ _, .resumed _ => true
   | .suspended _ _ _ (some .resumed), .delivered => true
   | .running (.waited _ .resumed _), .delivered => true
   | _, _ => false
 
+/--
+You use `refusedWait` to check that a waiter phase and continuation state agree on a canceled wait whose handoff was refused (`.refused` or `.finished`).
+-/
 def refusedWait : MutexPhase → MutexContinuation → Bool
   | .entering _ _ _, .refused => true
   | .suspended _ _ _ (some .cancelled), .finished => true
   | .running (.waited _ .cancelled _), .finished => true
   | _, _ => false
 
+/--
+You use `committed` to check whether a continuation state committed mutex delivery (`.resumed` or `.delivered`).
+-/
 def committed : MutexContinuation → Bool
   | .resumed _ | .delivered => true
   | _ => false
 
+/--
+You use `pendingContinuation` to check that no `.resume` event reached the continuation yet (`.idle`, `.cancelled`, `.waiting`, or `.thrown`).
+-/
 def pendingContinuation : MutexContinuation → Bool
   | .idle | .cancelled | .waiting _ | .thrown => true
   | _ => false
 
+/--
+You use `holds` to state that `task` holds the mutex: its last lock-relevant completion acquired the mutex and it is not in a release handoff.
+-/
 def holds (tasks : Nat → MutexTask) (task : Nat) : Prop :=
   holdsAfter (tasks task).completed = true ∧ isReleasing (tasks task).phase = false
 
+/--
+You use `receivesHandoff` to state that `task` is attached to a waiter handle whose continuation committed delivery.
+-/
 def receivesHandoff (continuations : Nat → MutexContinuation) (tasks : Nat → MutexTask) (task : Nat) : Prop :=
   ∃ handle, waiterHandle (tasks task).phase = some handle ∧ committed (continuations handle) = true
 
+/--
+You use `ownsMutex` to state that `task` owns the single mutex token: it either `holds` the mutex, `carriesHandoff`, or `receivesHandoff`.
+-/
 def ownsMutex (continuations : Nat → MutexContinuation) (tasks : Nat → MutexTask) (task : Nat) : Prop :=
   holds tasks task ∨ carriesHandoff (tasks task).phase = true ∨ receivesHandoff continuations tasks task
 
+/--
+You use `permitted` to define the client protocol for `AsyncMutex`: any task can call `lock` or `tryLock`, and only a task that `holds` the mutex can call `unlock`.
+-/
 def permitted (system : MutexSystem) (task : Nat) : Event Nat → Prop
   | .lock _ => True
   | .tryLock => True
   | .unlock => holds system.tasks task
   | _ => False
 
+/--
+You use `runningValid` to state that a `.running event` phase matches the task's `call`, ownership status, and expected `Context`.
+-/
 def runningValid (task : MutexTask) : Event Nat → Prop
   | .lock cancellable => task.call = some (.lock cancellable)
   | .tryLock => task.call = some .tryLock
@@ -98,32 +175,49 @@ def runningValid (task : MutexTask) : Event Nat → Prop
   | .waited _ _ context => ∃ identifier, context = .queued identifier
   | .resumed _ _ context => context = .releasing ∧ task.call = some .unlock
 
+/--
+You use `queuedHandle` to state that `handle` currently appears in some waiter entry of `state.waiters`.
+-/
 def queuedHandle (state : State Nat) (handle : Nat) : Prop :=
   ∃ waiter ∈ state.waiters, waiter.handle = handle
 
+/--
+You use `waitConsistent` to state that a queued waiter's phase and continuation fall into one of the three valid classes: `pendingWait`, `grantedWait`, or `refusedWait`.
+-/
 def waitConsistent (task : Nat) (phase : MutexPhase) (continuation : MutexContinuation) : Bool :=
   pendingWait task phase continuation || grantedWait phase continuation || refusedWait phase continuation
 
+/--
+We maintain `Invariant` across every driver step to prove mutual exclusion, queue integrity, continuation safety, and absence of traps.
+-/
 structure Invariant (state : State Nat) (continuations : Nat → MutexContinuation) (nextHandle : Nat)
     (creators : Nat → Nat) (tasks : Nat → MutexTask) : Prop where
+  /-- No task is in a `.trapped` phase. -/
   noTrap : ∀ task message, (tasks task).phase ≠ .trapped message
+  /-- Every `.creating` task carries `.acquiring cancellable` for an active `.lock cancellable` call. -/
   creatingValid : ∀ task context, (tasks task).phase = .creating context →
     ∃ cancellable, context = .acquiring cancellable ∧ (tasks task).call = some (.lock cancellable)
+  /-- Every `.running event` task satisfies `runningValid`. -/
   runningEventValid : ∀ task event, (tasks task).phase = .running event → runningValid (tasks task) event
+  /-- Every `.resuming` task is an `.unlock` handoff for a popped, allocated, unresumed handle whose waiter is still attached unless already `.thrown`. -/
   resumingValid : ∀ task handle context, (tasks task).phase = .resuming handle context →
     context = .releasing ∧ (tasks task).call = some .unlock ∧ ¬queuedHandle state handle ∧
       handle < nextHandle ∧ pendingContinuation (continuations handle) = true ∧
       (continuations handle = .thrown ∨
         (waiterHandle (tasks (creators handle)).phase = some handle ∧
           (queuedIdentifier (tasks (creators handle)).phase).isSome = true))
+  /-- Every task attached to a waiter handle owns an allocated handle (`< nextHandle`) that it created itself. -/
   waiterValid : ∀ task handle, waiterHandle (tasks task).phase = some handle →
     handle < nextHandle ∧ creators handle = task
+  /-- Every `.entering` or `.suspended` task carries a `.queued identifier` context. -/
   waitingQueued : ∀ task handle cancellable context outcome,
     ((tasks task).phase = .entering handle cancellable context ∨
       (tasks task).phase = .suspended handle cancellable context outcome) →
     ∃ identifier, context = .queued identifier
+  /-- Every freshly allocated handle in `.running (.created ...)` starts `.idle` and is not in `state.waiters`. -/
   createdValid : ∀ task handle context, (tasks task).phase = .running (.created handle context) →
     continuations handle = .idle ∧ ¬queuedHandle state handle
+  /-- Every queued waiter task has a fresh identifier, a `.lock` call, a `waitConsistent` continuation, one handle per identifier, and `pendingWait` while queued. -/
   queuedValid : ∀ task handle identifier, waiterHandle (tasks task).phase = some handle →
     queuedIdentifier (tasks task).phase = some identifier →
     identifier < state.nextIdentifier ∧ (∃ cancellable, (tasks task).call = some (.lock cancellable)) ∧
@@ -131,31 +225,53 @@ structure Invariant (state : State Nat) (continuations : Nat → MutexContinuati
       (∀ waiter ∈ state.waiters, waiter.identifier = identifier → waiter.handle = handle) ∧
       (queuedHandle state handle →
         ⟨identifier, handle⟩ ∈ state.waiters ∧ pendingWait task (tasks task).phase (continuations handle) = true)
+  /-- Every entry in `state.waiters` points to a creator task still attached to that exact handle and identifier. -/
   queueEntries : ∀ waiter ∈ state.waiters,
     waiterHandle (tasks (creators waiter.handle)).phase = some waiter.handle ∧
       queuedIdentifier (tasks (creators waiter.handle)).phase = some waiter.identifier
+  /-- Every waiter identifier in `state.waiters` is strictly less than `state.nextIdentifier`. -/
   queueFresh : ∀ waiter ∈ state.waiters, waiter.identifier < state.nextIdentifier
+  /-- Waiter identifiers in `state.waiters` strictly ascend from oldest (head) to newest (tail). -/
   queueSorted : state.waiters.Pairwise (fun first second => first.identifier < second.identifier)
+  /-- Every unallocated handle at or above `nextHandle` remains in `.idle`. -/
   freshContinuations : ∀ handle, nextHandle ≤ handle → continuations handle = .idle
+  /-- When the mutex is unlocked (`isLocked = false`), the waiter queue `state.waiters` is empty so no waiter is stranded. -/
   noStrandedWaiter : state.isLocked = false → state.waiters = []
+  /-- At most one task satisfies `ownsMutex` at any time. -/
   ownerUnique : ∀ first second, ownsMutex continuations tasks first →
     ownsMutex continuations tasks second → first = second
+  /-- The lock flag `isLocked` is `true` if and only if some task satisfies `ownsMutex`. -/
   lockedIffOwned : state.isLocked = true ↔ ∃ task, ownsMutex continuations tasks task
 
+/--
+You use `SystemInvariant` to unpack `Invariant` for a whole `MutexSystem`.
+-/
 def SystemInvariant (system : MutexSystem) : Prop :=
   Invariant system.component system.continuations system.nextHandle system.creators system.tasks
 
+/--
+You use `Reachable` as shorthand for `LockedStateMachine.Reachable component permitted`.
+-/
 abbrev Reachable (system : MutexSystem) : Prop :=
   LockedStateMachine.Reachable component permitted system
 
+/--
+We use this base-case lemma to prove that `System.initial component` satisfies `SystemInvariant`.
+-/
 theorem invariant_initial : SystemInvariant (System.initial component) := by
   constructor <;>
     simp [System.initial, component, waiterHandle, queuedIdentifier, ownsMutex, holds, holdsAfter,
       carriesHandoff, receivesHandoff, runningValid, queuedHandle]
 
+/--
+We use this helper to unfold `updateAt` into its `if`-expression during invariant proofs.
+-/
 theorem updateAt_apply {Value : Type} (function : Nat → Value) (index other : Nat) (value : Value) :
     updateAt function index value other = if other = index then value else function other := rfl
 
+/--
+We use this helper to transfer `ownsMutex` when two task maps agree on a task's completion history and ownership projections.
+-/
 theorem ownsMutex_of_same_view (continuations : Nat → MutexContinuation) (tasks : Nat → MutexTask)
     (updated : Nat → MutexTask) (task : Nat)
     (sameCompleted : (updated task).completed = (tasks task).completed)
@@ -165,6 +281,9 @@ theorem ownsMutex_of_same_view (continuations : Nat → MutexContinuation) (task
     ownsMutex continuations updated task ↔ ownsMutex continuations tasks task := by
   simp only [ownsMutex, holds, receivesHandoff, sameCompleted, sameReleasing, sameHandoff, sameWaiter]
 
+/--
+We use this helper to carry `ownerUnique` and `lockedIffOwned` across any task update that keeps `ownsMutex` unchanged for every task.
+-/
 theorem invariant_of_same_owners {state : State Nat} {continuations : Nat → MutexContinuation}
     {tasks updated : Nat → MutexTask}
     (same : ∀ task, ownsMutex continuations updated task ↔ ownsMutex continuations tasks task)
@@ -177,6 +296,9 @@ theorem invariant_of_same_owners {state : State Nat} {continuations : Nat → Mu
   simp only [same]
   exact ⟨ownerUnique, lockedIffOwned⟩
 
+/--
+We use this congruence lemma to preserve `Invariant` when an update changes only task fields outside `phase`, `call`, and `completed` (such as `cancelled` or `cancelSent`).
+-/
 theorem invariant_congr_tasks {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks updated : Nat → MutexTask}
     (samePhase : ∀ task, (updated task).phase = (tasks task).phase)
@@ -206,6 +328,9 @@ theorem invariant_congr_tasks {state : State Nat} {continuations : Nat → Mutex
   · exact queuedValid
   · exact queueEntries
 
+/--
+We use this preservation lemma to prove that `Step.start` keeps `SystemInvariant` under `permitted`.
+-/
 theorem invariant_start (system : MutexSystem) (task : Nat) (event : Event Nat)
     (invariant : SystemInvariant system) (idle : (system.tasks task).phase = .idle)
     (allowed : permitted system task event) :
@@ -291,11 +416,17 @@ theorem invariant_start (system : MutexSystem) (task : Nat) (event : Event Nat)
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this preservation lemma to prove that `Step.cancelTask` keeps `SystemInvariant` because it changes only `cancelled`.
+-/
 theorem invariant_cancel_task (system : MutexSystem) (task : Nat) (invariant : SystemInvariant system) :
     SystemInvariant (system.setTask task { system.tasks task with cancelled := true }) := by
   apply invariant_congr_tasks _ _ _ invariant <;> intro other <;> by_cases same : other = task <;>
     simp [System.setTask, same]
 
+/--
+We use this preservation lemma to prove that `Step.wake` keeps `SystemInvariant` when a `.suspended` waiter moves to `.running (.waited ...)`.
+-/
 theorem invariant_wake (system : MutexSystem) (task handle : Nat) (cancellable : Bool)
     (context : Context Nat) (outcome : WaitOutcome) (invariant : SystemInvariant system)
     (woken : (system.tasks task).phase = .suspended handle cancellable context (some outcome)) :
@@ -400,6 +531,9 @@ theorem invariant_wake (system : MutexSystem) (task handle : Nat) (cancellable :
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this helper to show that a phase with no `waiterHandle` also has no `queuedIdentifier`.
+-/
 theorem queuedIdentifier_none_of_waiterHandle_none (phase : MutexPhase)
     (detached : waiterHandle phase = none) : queuedIdentifier phase = none := by
   rcases phase with _ | event | _ | _ | _ | _ | _
@@ -407,12 +541,18 @@ theorem queuedIdentifier_none_of_waiterHandle_none (phase : MutexPhase)
   all_goals try simp [waiterHandle] at detached
   cases event <;> simp_all [queuedIdentifier]
 
+/--
+We use this helper to extract `waiterHandle phase = some handle` from either an `.entering` or a `.suspended` phase.
+-/
 theorem waiterHandle_of_waiting (phase : MutexPhase) (handle : Nat) (cancellable : Bool)
     (context : Context Nat) (outcome : Option WaitOutcome)
     (waiting : phase = .entering handle cancellable context ∨ phase = .suspended handle cancellable context outcome) :
     waiterHandle phase = some handle := by
   rcases waiting with waiting | waiting <;> simp [waiting, waiterHandle]
 
+/--
+We use this preservation lemma for single-task transitions that leave the component state, waiter attachment, and ownership set unchanged.
+-/
 theorem invariant_neutral_update {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task : Nat) (value : MutexTask)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -496,6 +636,9 @@ theorem invariant_neutral_update {state : State Nat} {continuations : Nat → Mu
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this helper to deduce from `Invariant` that no task owns the mutex when `state.isLocked` is `false`.
+-/
 theorem no_owner_when_unlocked {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) (unlocked : state.isLocked = false)
@@ -504,6 +647,9 @@ theorem no_owner_when_unlocked {state : State Nat} {continuations : Nat → Mute
   have := invariant.lockedIffOwned.2 ⟨task, owns⟩
   rw [unlocked] at this; cases this
 
+/--
+We use this helper to show that no task can be in `.resuming` while `state.isLocked` is `false`.
+-/
 theorem not_resuming_when_unlocked {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) (unlocked : state.isLocked = false)
@@ -512,6 +658,9 @@ theorem not_resuming_when_unlocked {state : State Nat} {continuations : Nat → 
   apply no_owner_when_unlocked invariant unlocked task
   exact Or.inr (Or.inl (by simp [resuming, carriesHandoff]))
 
+/--
+We use this preservation lemma when a task acquires an unlocked mutex directly (via `lock`, `tryLock`, or `created`) and becomes the unique owner.
+-/
 theorem invariant_acquire {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task : Nat) (value : MutexTask)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -583,6 +732,9 @@ theorem invariant_acquire {state : State Nat} {continuations : Nat → MutexCont
     · exact absurd firstOwns (others first firstSame)
   · simp only [true_iff]; exact ⟨task, newOwner⟩
 
+/--
+We use this helper to confirm that every waiter handle in `state.waiters` is strictly less than `nextHandle`.
+-/
 theorem queue_handle_below_next {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) :
@@ -590,6 +742,9 @@ theorem queue_handle_below_next {state : State Nat} {continuations : Nat → Mut
   intro waiter member
   exact (invariant.waiterValid _ _ (invariant.queueEntries waiter member).1).1
 
+/--
+We use this preservation lemma to prove that `Step.create` keeps `SystemInvariant` when a `.creating` task allocates a fresh handle.
+-/
 theorem invariant_create (system : MutexSystem) (task : Nat) (context : Context Nat)
     (invariant : SystemInvariant system) (creating : (system.tasks task).phase = .creating context) :
     SystemInvariant ({ system with
@@ -695,12 +850,18 @@ theorem invariant_create (system : MutexSystem) (task : Nat) (context : Context 
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this helper to deduce `pendingContinuation` from `pendingWait`.
+-/
 theorem pendingContinuation_of_pendingWait (task : Nat) (phase : MutexPhase)
     (continuation : MutexContinuation) (pending : pendingWait task phase continuation = true) :
     pendingContinuation continuation = true := by
   unfold pendingWait at pending
   split at pending <;> simp_all [pendingContinuation]
 
+/--
+We use this helper to prove that any queued waiter entry with `handle` must also have the task's `queuedIdentifier`.
+-/
 theorem queued_waiter_matches {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) (task handle identifier : Nat)
@@ -713,6 +874,9 @@ theorem queued_waiter_matches {state : State Nat} {continuations : Nat → Mutex
   cases waiter
   simp_all
 
+/--
+We use this helper to prove that once `release` pops the head waiter, its handle does not appear again in `remaining`.
+-/
 theorem popped_waiter_not_queued {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) (waiter : Waiter Nat)
@@ -731,6 +895,9 @@ theorem popped_waiter_not_queued {state : State Nat} {continuations : Nat → Mu
   rw [first] at this
   omega
 
+/--
+We use this preservation lemma when `release` finds an empty waiter queue, sets `isLocked := false`, and completes the unlocker.
+-/
 theorem invariant_release_empty {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task : Nat) (value : MutexTask)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -799,6 +966,9 @@ theorem invariant_release_empty {state : State Nat} {continuations : Nat → Mut
   · intro first _ firstOwns; exact absurd firstOwns (notOwner first)
   · simp only [Bool.false_eq_true, false_iff, not_exists]; exact notOwner
 
+/--
+We use this preservation lemma when `release` pops the head waiter, keeps `isLocked = true`, and moves the unlocker to `.resuming`.
+-/
 theorem invariant_release_handoff {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task : Nat) (value : MutexTask)
     (waiter : Waiter Nat) (remaining : List (Waiter Nat))
@@ -901,6 +1071,9 @@ theorem invariant_release_handoff {state : State Nat} {continuations : Nat → M
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this preservation lemma when `enqueue` sees `isLocked = true`, appends a new waiter with `nextIdentifier`, and moves the caller to `.entering`.
+-/
 theorem invariant_enqueue {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task handle : Nat)
     (cancellable : Bool)
@@ -1059,16 +1232,25 @@ theorem invariant_enqueue {state : State Nat} {continuations : Nat → MutexCont
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this helper to deduce that a consistent `.running (.waited _ .resumed _)` phase must have continuation `.delivered`.
+-/
 theorem grantedWait_of_waited_resumed (task handle identifier : Nat) (continuation : MutexContinuation)
     (consistent : waitConsistent task (.running (.waited handle .resumed (.queued identifier))) continuation = true) :
     continuation = .delivered := by
   cases continuation <;> simp_all [waitConsistent, pendingWait, grantedWait, refusedWait]
 
+/--
+We use this helper to deduce that a consistent `.running (.waited _ .cancelled _)` phase must have continuation `.thrown` or `.finished`.
+-/
 theorem cancelled_wait_continuation (task handle identifier : Nat) (continuation : MutexContinuation)
     (consistent : waitConsistent task (.running (.waited handle .cancelled (.queued identifier))) continuation = true) :
     continuation = .thrown ∨ continuation = .finished := by
   cases continuation <;> simp_all [waitConsistent, pendingWait, grantedWait, refusedWait]
 
+/--
+We use this preservation lemma when a granted waiter completes `.waited _ .resumed`, transfers ownership from `receivesHandoff` to `holds`, and returns to `.idle`.
+-/
 theorem invariant_granted_completion {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task handle identifier : Nat)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -1175,6 +1357,9 @@ theorem invariant_granted_completion {state : State Nat} {continuations : Nat �
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this preservation lemma when a canceled waiter completes `.waited _ .cancelled`, filters its identifier from `waiters`, and fails with `.cancelled`.
+-/
 theorem invariant_cancelled_completion {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task handle identifier : Nat)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -1299,6 +1484,9 @@ theorem invariant_cancelled_completion {state : State Nat} {continuations : Nat 
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this preservation lemma to prove that `Step.transition` keeps `SystemInvariant` across every `AsyncMutex.Event` arm.
+-/
 theorem invariant_transition (system : MutexSystem) (task : Nat) (event : Event Nat)
     (invariant : SystemInvariant system) (running : (system.tasks task).phase = .running event) :
     SystemInvariant ({ system with component := (component.transition system.component event).2 }.setTask task
@@ -1398,6 +1586,9 @@ theorem invariant_transition (system : MutexSystem) (task : Nat) (event : Event 
       simp [ownsMutex, holds, receivesHandoff, running, isReleasing, carriesHandoff, waiterHandle, call,
         holdsAfter]
 
+/--
+We use this preservation lemma when `Step.wait` or `Step.cancel` updates one waiter's phase and continuation without change to ownership.
+-/
 theorem invariant_waiter_update {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task handle identifier : Nat)
     (value : MutexTask) (continuation : MutexContinuation)
@@ -1557,19 +1748,31 @@ theorem invariant_waiter_update {state : State Nat} {continuations : Nat → Mut
   · exact updatedOwnerUnique
   · exact updatedLockedIffOwned
 
+/--
+We use this simp lemma to collapse two back-to-back `updateAt` calls on the same index into the second update.
+-/
 @[simp] theorem updateAt_updateAt_same {Value : Type} (function : Nat → Value) (index : Nat)
     (first second : Value) : updateAt (updateAt function index first) index second = updateAt function index second := by
   funext other; by_cases same : other = index <;> simp [updateAt, same]
 
+/--
+We use this simp lemma to drop a no-op `updateAt` that writes `function index` back at `index`.
+-/
 @[simp] theorem updateAt_self {Value : Type} (function : Nat → Value) (index : Nat) :
     updateAt function index (function index) = function := by
   funext other; by_cases same : other = index <;> simp [updateAt, same]
 
+/--
+We use this helper to list the four continuation states possible when a consistent waiter is still in `.entering`: `.idle`, `.cancelled`, `.resumed ()`, or `.refused`.
+-/
 theorem entering_continuation (task handle identifier : Nat) (cancellable : Bool) (continuation : MutexContinuation)
     (consistent : waitConsistent task (.entering handle cancellable (.queued identifier)) continuation = true) :
     continuation = .idle ∨ continuation = .cancelled ∨ continuation = .resumed () ∨ continuation = .refused := by
   cases continuation <;> simp_all [waitConsistent, pendingWait, grantedWait, refusedWait]
 
+/--
+We use this preservation lemma to prove that `Step.wait` keeps `SystemInvariant` across all four `.entering` continuation cases.
+-/
 theorem invariant_wait (system : MutexSystem) (task handle : Nat) (cancellable : Bool) (context : Context Nat)
     (invariant : SystemInvariant system)
     (entering : (system.tasks task).phase = .entering handle cancellable context) :
@@ -1625,6 +1828,9 @@ theorem invariant_wait (system : MutexSystem) (task handle : Nat) (cancellable :
     simp [refused, CancellableContinuation.transition, rawResumption, Phase.receive]
     exact result
 
+/--
+We use this preservation lemma to prove that `Step.cancel` keeps `SystemInvariant` for every possible continuation state.
+-/
 theorem invariant_cancel (system : MutexSystem) (task handle : Nat) (context : Context Nat)
     (outcome : Option WaitOutcome) (invariant : SystemInvariant system)
     (waiting : (system.tasks task).phase = .entering handle true context ∨
@@ -1709,6 +1915,9 @@ theorem invariant_cancel (system : MutexSystem) (task handle : Nat) (context : C
     simp [CancellableContinuation.transition, rawResumption, continuation, same]
     exact congruent
 
+/--
+We use this preservation lemma when `Step.resume` hits a `.thrown` continuation whose canceled waiter already detached and returned to `.idle`.
+-/
 theorem invariant_resume_unattached {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task handle : Nat)
     (invariant : Invariant state continuations nextHandle creators tasks)
@@ -1819,6 +2028,9 @@ theorem invariant_resume_unattached {state : State Nat} {continuations : Nat →
   · exact updatedOwnerUnique
   · simp only [owners]; exact lockedIffOwned
 
+/--
+We use this helper to show that any task with both a `waiterHandle` and a `queuedIdentifier` is neither `isReleasing` nor `carriesHandoff`.
+-/
 theorem waiter_phase_not_releasing (phase : MutexPhase) (handle identifier : Nat)
     (attached : waiterHandle phase = some handle) (identified : queuedIdentifier phase = some identifier) :
     isReleasing phase = false ∧ carriesHandoff phase = false := by
@@ -1827,6 +2039,9 @@ theorem waiter_phase_not_releasing (phase : MutexPhase) (handle identifier : Nat
     simp [waiterHandle, queuedIdentifier, isReleasing, carriesHandoff]
   cases event <;> simp
 
+/--
+We use this preservation lemma when `Step.resume` signals a handle whose waiter task is still attached, either with `delivered = true` or `delivered = false`.
+-/
 theorem invariant_resume_attached {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask} (task waiter handle identifier : Nat)
     (continuation : MutexContinuation) (delivered : Bool) (value : MutexTask)
@@ -2041,6 +2256,9 @@ theorem invariant_resume_attached {state : State Nat} {continuations : Nat → M
     · exact ⟨task, by simp⟩
     · exact ⟨waiter, by simp⟩
 
+/--
+We use this helper to deduce that any attached waiter whose continuation is not `.idle` already has a `queuedIdentifier`.
+-/
 theorem identifier_of_attached {state : State Nat} {continuations : Nat → MutexContinuation}
     {nextHandle : Nat} {creators : Nat → Nat} {tasks : Nat → MutexTask}
     (invariant : Invariant state continuations nextHandle creators tasks) (waiter handle : Nat)
@@ -2069,11 +2287,17 @@ theorem identifier_of_attached {state : State Nat} {continuations : Nat → Mute
     exact ⟨identifier, rfl⟩
   | _ => rw [phase] at attached; simp [waiterHandle] at attached
 
+/--
+We use this helper to show that when a `.thrown` continuation transitions to `.finished`, a consistent waiter phase stays `waitConsistent`.
+-/
 theorem refusedWait_of_thrown (waiter : Nat) (phase : MutexPhase)
     (consistent : waitConsistent waiter phase .thrown = true) : waitConsistent waiter phase .finished = true := by
   unfold waitConsistent pendingWait grantedWait refusedWait at *
   split at consistent <;> simp_all
 
+/--
+We use this preservation lemma to prove that `Step.resume` keeps `SystemInvariant` across `.idle`, `.waiting`, `.cancelled`, and `.thrown` continuations.
+-/
 theorem invariant_resume (system : MutexSystem) (task handle : Nat) (context : Context Nat)
     (invariant : SystemInvariant system) (resuming : (system.tasks task).phase = .resuming handle context) :
     SystemInvariant (system.afterResume component task handle context) := by
@@ -2188,6 +2412,9 @@ theorem invariant_resume (system : MutexSystem) (task handle : Nat) (context : C
   | refused => simp [continuation, pendingContinuation] at pending
   | finished => simp [continuation, pendingContinuation] at pending
 
+/--
+Under the client protocol `permitted`, every reachable state of `AsyncMutex` satisfies `SystemInvariant`.
+-/
 theorem invariant_holds {system : MutexSystem} (reachable : Reachable system) : SystemInvariant system := by
   induction reachable with
   | initial => exact invariant_initial
@@ -2205,29 +2432,53 @@ theorem invariant_holds {system : MutexSystem} (reachable : Reachable system) : 
     | wake task handle cancellable context outcome woken =>
       exact invariant_wake system task handle cancellable context outcome invariant woken
 
+/--
+We use this helper to extend a `Reachable` witness across one `Step`.
+-/
 theorem reachable_after_step {system next : MutexSystem} (reachable : Reachable system)
     (step : Step component permitted system next) : Reachable next :=
   LockedStateMachine.Reachable.step reachable step
 
+/--
+When all tasks obey the client protocol `permitted`, at most one task holds the mutex in any reachable state.
+
+For a Swift caller, this guarantees mutual exclusion across concurrent `lock()`, `lockUnlessCancelled()`, and `tryLock()` calls.
+-/
 theorem mutual_exclusion {system : MutexSystem} (reachable : Reachable system) (first second : Nat)
     (firstHolds : holds system.tasks first) (secondHolds : holds system.tasks second) : first = second :=
   (invariant_holds reachable).ownerUnique first second (Or.inl firstHolds) (Or.inl secondHolds)
 
+/--
+When all tasks obey `permitted`, at most one task owns the mutex token (whether it holds the lock, carries a handoff, or receives a handoff).
+-/
 theorem at_most_one_owner {system : MutexSystem} (reachable : Reachable system) (first second : Nat)
     (firstOwns : ownsMutex system.continuations system.tasks first)
     (secondOwns : ownsMutex system.continuations system.tasks second) : first = second :=
   (invariant_holds reachable).ownerUnique first second firstOwns secondOwns
 
+/--
+Under `permitted`, the mutex is locked (`isLocked = true`) if and only if some task holds the mutex or owns an in-flight handoff.
+
+For a Swift engineer, this proves that the mutex never leaks into a permanently locked state with no owner.
+-/
 theorem locked_exactly_when_held_or_handoff_in_flight {system : MutexSystem} (reachable : Reachable system) :
     system.component.isLocked = true ↔
       ∃ task, holds system.tasks task ∨ carriesHandoff (system.tasks task).phase = true ∨
         receivesHandoff system.continuations system.tasks task :=
   (invariant_holds reachable).lockedIffOwned
 
+/--
+Under `permitted`, whenever `isLocked` is `false`, the waiter queue `waiters` is empty.
+
+For a Swift caller, this proves that `unlock()` never leaves a waiter stranded in the queue while the mutex appears unlocked.
+-/
 theorem unlocked_mutex_has_no_waiters {system : MutexSystem} (reachable : Reachable system)
     (unlocked : system.component.isLocked = false) : system.component.waiters = [] :=
   (invariant_holds reachable).noStrandedWaiter unlocked
 
+/--
+We use this helper to classify every `pendingWait` pair into `.entering` (`.idle`/`.cancelled`), `.suspended ... none` (`.waiting`), or `.thrown`.
+-/
 theorem pending_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
     (continuation : MutexContinuation)
     (attached : waiterHandle phase = some handle) (identified : queuedIdentifier phase = some identifier)
@@ -2249,6 +2500,9 @@ theorem pending_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
   · exact ⟨false, Or.inr (Or.inr rfl)⟩
   · cases pending
 
+/--
+Under `permitted`, every entry in `waiters` belongs to a waiter that is `.entering`, `.suspended` on `.waiting task`, or already `.thrown` by cancellation.
+-/
 theorem queued_waiter_is_suspended_or_cancelling {system : MutexSystem} (reachable : Reachable system)
     (waiter : Waiter Nat) (member : waiter ∈ system.component.waiters) :
     ∃ task cancellable,
@@ -2263,28 +2517,48 @@ theorem queued_waiter_is_suspended_or_cancelling {system : MutexSystem} (reachab
   obtain ⟨_, pending⟩ := entryQueued ⟨waiter, member, rfl⟩
   exact ⟨_, pending_wait_shape _ _ _ _ _ attached identified pending⟩
 
+/--
+Under `permitted`, waiter identifiers in `waiters` are strictly ordered from the oldest waiter at the head to the newest at the tail.
+-/
 theorem queue_identifiers_increase_from_oldest {system : MutexSystem} (reachable : Reachable system) :
     system.component.waiters.Pairwise (fun older newer => older.identifier < newer.identifier) :=
   (invariant_holds reachable).queueSorted
 
+/--
+Under `permitted`, no two entries in `waiters` share the same waiter identifier.
+-/
 theorem queue_has_no_duplicate_identifier {system : MutexSystem} (reachable : Reachable system) :
     (system.component.waiters.map Waiter.identifier).Nodup := by
   have sorted := queue_identifiers_increase_from_oldest reachable
   rw [List.Nodup, List.pairwise_map]
   exact sorted.imp (fun less => Nat.ne_of_lt less)
 
+/--
+Under `permitted`, every queued waiter has an identifier strictly less than `nextIdentifier`, so any new waiter receives a strictly larger identifier.
+-/
 theorem new_waiter_gets_largest_identifier {system : MutexSystem} (reachable : Reachable system) :
     ∀ waiter ∈ system.component.waiters, waiter.identifier < system.component.nextIdentifier :=
   (invariant_holds reachable).queueFresh
 
+/--
+In every reachable state of `AsyncMutex`, the driver resumes the raw continuation of each handle at most once.
+-/
 theorem raw_continuation_resumed_at_most_once {system : MutexSystem} (reachable : Reachable system)
     (handle : Nat) : system.rawResumes handle ≤ 1 :=
   LockedStateMachine.raw_continuation_resumed_at_most_once_per_handle reachable handle
 
+/--
+When all tasks obey the client protocol `permitted`, no task ever enters a `.trapped` phase.
+
+For a Swift caller, this guarantees that `AsyncMutex` never hits `preconditionFailure` as long as only the lock owner calls `unlock()`.
+-/
 theorem no_task_traps {system : MutexSystem} (reachable : Reachable system) (task : Nat) (message : String) :
     (system.tasks task).phase ≠ .trapped message :=
   (invariant_holds reachable).noTrap task message
 
+/--
+Under `permitted`, whenever a task runs `AsyncMutex.transition`, the returned action is never `.trap`.
+-/
 theorem transition_never_traps {system : MutexSystem} (reachable : Reachable system) (task : Nat)
     (event : Event Nat) (running : (system.tasks task).phase = .running event) (message : String) :
     (transition system.component event).1 ≠ .trap message := by
@@ -2293,6 +2567,9 @@ theorem transition_never_traps {system : MutexSystem} (reachable : Reachable sys
   apply no_task_traps next task message
   simp [System.setTask, component, trapped, Task.perform]
 
+/--
+Under `permitted`, whenever a waiter enters `CancellableContinuation.wait`, the continuation never returns `.trap`.
+-/
 theorem continuation_wait_never_misused {system : MutexSystem} (reachable : Reachable system)
     (task handle : Nat) (cancellable : Bool) (context : Context Nat)
     (entering : (system.tasks task).phase = .entering handle cancellable context) (message : String) :
@@ -2302,6 +2579,9 @@ theorem continuation_wait_never_misused {system : MutexSystem} (reachable : Reac
   apply no_task_traps next task message
   simp [System.afterWait, System.signal, System.settle, System.setTask, trapped, rawResumption]
 
+/--
+Under `permitted`, whenever an unlocker calls `CancellableContinuation.resume`, the continuation never returns `.trap`.
+-/
 theorem continuation_resume_never_misused {system : MutexSystem} (reachable : Reachable system)
     (task handle : Nat) (context : Context Nat)
     (resuming : (system.tasks task).phase = .resuming handle context) (message : String) :
@@ -2311,26 +2591,41 @@ theorem continuation_resume_never_misused {system : MutexSystem} (reachable : Re
   apply no_task_traps next task message
   simp [System.afterResume, System.signal, System.settle, System.setTask, trapped, rawResumption]
 
+/--
+Under `permitted`, whenever a task is about to execute `.unlock`, the mutex flag `isLocked` is guaranteed to be `true`.
+-/
 theorem unlock_precondition_holds {system : MutexSystem} (reachable : Reachable system) (task : Nat)
     (running : (system.tasks task).phase = .running .unlock) : system.component.isLocked = true := by
   have invariant := invariant_holds reachable
   have valid := invariant.runningEventValid task .unlock running
   exact invariant.lockedIffOwned.2 ⟨task, Or.inl ⟨valid.2, by simp [running, isReleasing]⟩⟩
 
+/--
+When the mutex is locked and `waiters` is `oldest :: others`, `.unlock` pops `oldest` first (FIFO order) and returns `.resume oldest.handle .releasing`.
+-/
 theorem unlock_resumes_oldest_waiter (state : State Nat) (oldest : Waiter Nat) (others : List (Waiter Nat))
     (locked : state.isLocked = true) (queue : state.waiters = oldest :: others) :
     transition state .unlock = (.resume oldest.handle .releasing, { state with waiters := others }) := by
   simp [transition, locked, release, queue]
 
+/--
+When the mutex is locked and `waiters` is empty, the state machine clears `isLocked` and completes `.unlock` with `true`.
+-/
 theorem unlock_without_waiters_unlocks (state : State Nat) (locked : state.isLocked = true)
     (queue : state.waiters = []) :
     transition state .unlock = (.complete true, { state with isLocked := false }) := by
   simp [transition, locked, release, queue]
 
+/--
+If a caller violates the client protocol and sends `.unlock` while `isLocked` is `false`, the state machine traps immediately.
+-/
 theorem unlock_while_unlocked_traps (state : State Nat) (unlocked : state.isLocked = false) :
     transition state .unlock = (.trap "AsyncMutex.unlock() called while the mutex is not locked.", state) := by
   simp [transition, unlocked]
 
+/--
+When the mutex is locked, `.created` appends the new waiter at the tail of `waiters` with `nextIdentifier` and increments `nextIdentifier`.
+-/
 theorem waiter_joins_at_the_end (state : State Nat) (handle : Nat) (cancellable : Bool)
     (locked : state.isLocked = true) :
     transition state (.created handle (.acquiring cancellable)) =
@@ -2340,6 +2635,11 @@ theorem waiter_joins_at_the_end (state : State Nat) (handle : Nat) (cancellable 
           nextIdentifier := state.nextIdentifier + 1 }) := by
   simp [transition, enqueue, locked]
 
+/--
+Under `permitted`, while any handoff is in flight (`carriesHandoff` or `receivesHandoff`), the mutex stays locked so no barger can steal the lock.
+
+Because the mutex stays locked, the state machine returns `false` on `tryLock`, allocates a waiter on `lock`, and queues at the tail on `created`.
+-/
 theorem handoff_keeps_mutex_locked {system : MutexSystem} (reachable : Reachable system) (task : Nat)
     (inFlight : carriesHandoff (system.tasks task).phase = true ∨
       receivesHandoff system.continuations system.tasks task) :
@@ -2356,6 +2656,9 @@ theorem handoff_keeps_mutex_locked {system : MutexSystem} (reachable : Reachable
   · intro cancellable; simp [transition, locked]
   · intro handle cancellable; simp [transition, enqueue, locked]
 
+/--
+We use this helper to narrow any consistent waiter with a `committed` continuation to the three exact `grantedWait` phase-continuation pairs.
+-/
 theorem granted_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
     (continuation : MutexContinuation)
     (attached : waiterHandle phase = some handle) (identified : queuedIdentifier phase = some identifier)
@@ -2384,6 +2687,9 @@ theorem granted_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
     cases context <;> simp_all [waiterHandle, queuedIdentifier]
   · cases granted
 
+/--
+Under `permitted`, every task that satisfies `receivesHandoff` is in one of the three exact granted-wait shapes.
+-/
 theorem granted_waiter_state {system : MutexSystem} (reachable : Reachable system) (task : Nat)
     (granted : receivesHandoff system.continuations system.tasks task) :
     ∃ handle cancellable identifier,
@@ -2402,18 +2708,30 @@ theorem granted_waiter_state {system : MutexSystem} (reachable : Reachable syste
   obtain ⟨cancellable, shape⟩ := granted_wait_shape _ _ _ _ _ attached identified consistent isCommitted
   exact ⟨handle, cancellable, identifier, shape⟩
 
+/--
+Once a continuation is in `.resumed` or `.delivered`, a `.cancel` event returns `.nothing` and leaves the committed state unchanged.
+-/
 theorem grant_survives_cancellation (value : Unit) :
     CancellableContinuation.transition (.resumed value : MutexContinuation) .cancel = (.nothing, .resumed value) ∧
       CancellableContinuation.transition (.delivered : MutexContinuation) .cancel = (.nothing, .delivered) :=
   ⟨rfl, rfl⟩
 
+/--
+When a waiter calls `wait` on a continuation already in `.resumed ()`, the shell immediately returns `()` and enters `.delivered`.
+-/
 theorem granted_wait_returns (raw : Nat) :
     CancellableContinuation.transition (.resumed () : MutexContinuation) (.wait raw) =
       (.resume (.returning raw ()), .delivered) := rfl
 
+/--
+When a granted waiter feeds `.waited _ .resumed (.queued _)` back to `transition`, the mutex completes the lock call with `true`.
+-/
 theorem granted_waiter_completes_with_success (state : State Nat) (handle identifier : Nat) :
     transition state (.waited handle .resumed (.queued identifier)) = (.complete true, state) := rfl
 
+/--
+Once `cancelWon` is `true` on a continuation, no event can move it to a committed state and `cancelWon` stays `true`.
+-/
 theorem cancelled_continuation_is_never_granted (continuation : MutexContinuation)
     (event : CancellableContinuation.Event Nat Unit) (won : continuation.cancelWon = true) :
     (CancellableContinuation.transition continuation event).2.committed = false ∧
@@ -2422,9 +2740,15 @@ theorem cancelled_continuation_is_never_granted (continuation : MutexContinuatio
     simp_all [CancellableContinuation.State.cancelWon, CancellableContinuation.transition,
       CancellableContinuation.State.committed]
 
+/--
+When a canceled waiter feeds `.waited _ .cancelled (.queued _)` back to `transition`, the state machine returns `.fail .cancelled`.
+-/
 theorem cancelled_waiter_fails (state : State Nat) (handle identifier : Nat) :
     (transition state (.waited handle .cancelled (.queued identifier))).1 = .fail .cancelled := rfl
 
+/--
+When a popped waiter refused the handoff (`.resumed _ false .releasing`), the state machine calls `release` to resume the next oldest waiter or unlock if none remain.
+-/
 theorem refused_handoff_passes_on (state : State Nat) (handle : Nat) :
     transition state (.resumed handle false .releasing) = release state ∧
       (state.waiters = [] → release state = (.complete true, { state with isLocked := false })) ∧
@@ -2434,6 +2758,9 @@ theorem refused_handoff_passes_on (state : State Nat) (handle : Nat) :
   · intro empty; simp [release, empty]
   · intro oldest others queue; simp [release, queue]
 
+/--
+We use this list helper to prove that when waiter identifiers are unique, `List.filter` on `before ++ removed :: after` drops `removed` and yields `before ++ after`.
+-/
 theorem filter_removes_exactly_one (before after : List (Waiter Nat)) (removed : Waiter Nat)
     (unique : ((before ++ removed :: after).map Waiter.identifier).Nodup) :
     List.filter (fun waiter => !(waiter.identifier == removed.identifier)) (before ++ removed :: after) =
@@ -2454,6 +2781,9 @@ theorem filter_removes_exactly_one (before after : List (Waiter Nat)) (removed :
     simpa using fun equal => this waiter member equal
   simp [keepBefore, keepAfter]
 
+/--
+Under `permitted`, when a canceled waiter runs `.waited _ .cancelled`, the state machine removes only that waiter and keeps every other waiter in exact FIFO order.
+-/
 theorem cancellation_removes_exactly_that_waiter {system : MutexSystem} (reachable : Reachable system)
     (before after : List (Waiter Nat)) (removed : Waiter Nat)
     (queue : system.component.waiters = before ++ removed :: after) :
@@ -2464,12 +2794,18 @@ theorem cancellation_removes_exactly_that_waiter {system : MutexSystem} (reachab
   simp only [transition, queue]
   exact filter_removes_exactly_one before after removed unique
 
+/--
+We use this frame lemma to show that `System.signal` on `handle` leaves every other continuation unchanged.
+-/
 theorem signal_keeps_other_continuation (system : MutexSystem) (handle other : Nat)
     (event : CancellableContinuation.Event Nat Unit) (different : other ≠ handle) :
     (system.signal handle event).2.continuations other = system.continuations other := by
   unfold System.signal
   split <;> simp [different]
 
+/--
+We use this frame lemma to show that `System.signal` leaves `task` unchanged when the action does not resume `task` as a raw waiter.
+-/
 theorem signal_keeps_other_task (system : MutexSystem) (handle task : Nat)
     (event : CancellableContinuation.Event Nat Unit)
     (notRaw : ∀ outcome, rawResumption (CancellableContinuation.transition (system.continuations handle) event).1 ≠
@@ -2483,6 +2819,9 @@ theorem signal_keeps_other_task (system : MutexSystem) (handle task : Nat)
       intro equal; subst equal; exact notRaw outcome found
     simp [different]
 
+/--
+We use this frame lemma to show that `System.settle` for `actor` leaves every other `task` and all `continuations` unchanged.
+-/
 theorem settle_keeps_other_task (system : MutexSystem) (actor task : Nat)
     (action : CancellableContinuation.Action Nat Unit) (phase : MutexPhase) (different : task ≠ actor) :
     (system.settle actor action phase).tasks task = system.tasks task ∧
@@ -2490,6 +2829,9 @@ theorem settle_keeps_other_task (system : MutexSystem) (actor task : Nat)
   unfold System.settle
   split <;> simp [System.setTask, different]
 
+/--
+We use this helper to carry `receivesHandoff` across a step that leaves both the waiter's phase and its handle's continuation unchanged.
+-/
 theorem granted_of_same_view {system next : MutexSystem} (task handle : Nat)
     (attached : waiterHandle (system.tasks task).phase = some handle)
     (isCommitted : committed (system.continuations handle) = true)
@@ -2498,6 +2840,9 @@ theorem granted_of_same_view {system next : MutexSystem} (task handle : Nat)
     receivesHandoff next.continuations next.tasks task :=
   ⟨handle, by rw [samePhase]; exact attached, by rw [sameContinuation]; exact isCommitted⟩
 
+/--
+We use this helper to prove that when a reachable waiter's continuation is `.waiting raw`, the stored `raw` task index equals `waiter`.
+-/
 theorem waiting_raw_is_the_waiter {system : MutexSystem} (reachable : Reachable system) (waiter handle raw : Nat)
     (attached : waiterHandle (system.tasks waiter).phase = some handle)
     (waiting : system.continuations handle = .waiting raw) : raw = waiter := by
@@ -2509,6 +2854,12 @@ theorem waiting_raw_is_the_waiter {system : MutexSystem} (reachable : Reachable 
   unfold waitConsistent pendingWait grantedWait refusedWait
   split <;> simp_all
 
+/--
+Under `permitted`, once a waiter satisfies `receivesHandoff`, no concurrent step can revoke that grant.
+
+After any `Step`, the waiter either still satisfies `receivesHandoff` or completes its `lock` call with `.returned true`.
+For a Swift caller, this guarantees that a committed handoff always beats a late cancellation and never throws `CancellationError`.
+-/
 theorem grant_is_never_revoked {system next : MutexSystem} (reachable : Reachable system)
     (step : Step component permitted system next) (task : Nat)
     (granted : receivesHandoff system.continuations system.tasks task) :
@@ -2647,9 +2998,15 @@ theorem grant_is_never_revoked {system next : MutexSystem} (reachable : Reachabl
       exact ⟨grantHandle, by simp [System.setTask, component, waiterHandle], by simp [System.setTask, delivered, committed]⟩
     · exact keep (by simp [System.setTask, same]) rfl
 
+/--
+You use `cancellationWon` to state that `task` is attached to a waiter handle whose continuation decided for cancellation (`cancelWon = true`).
+-/
 def cancellationWon (continuations : Nat → MutexContinuation) (tasks : Nat → MutexTask) (task : Nat) : Prop :=
   ∃ handle, waiterHandle (tasks task).phase = some handle ∧ (continuations handle).cancelWon = true
 
+/--
+We use this helper to narrow any consistent waiter with `cancelWon = true` to `.entering`, `.suspended ... (some .cancelled)`, or `.running (.waited _ .cancelled _)`.
+-/
 theorem cancelled_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
     (continuation : MutexContinuation)
     (attached : waiterHandle phase = some handle) (identified : queuedIdentifier phase = some identifier)
@@ -2685,6 +3042,9 @@ theorem cancelled_wait_shape (task handle identifier : Nat) (phase : MutexPhase)
     | _ => simp [waiterHandle] at attached
   | _ => simp [waiterHandle] at attached
 
+/--
+A waiter where `cancellationWon` holds never satisfies `receivesHandoff`, so a canceled waiter never receives mutex ownership.
+-/
 theorem cancelled_waiter_never_receives_the_mutex {system : MutexSystem} (task : Nat)
     (won : cancellationWon system.continuations system.tasks task) :
     ¬receivesHandoff system.continuations system.tasks task := by
@@ -2695,6 +3055,12 @@ theorem cancelled_waiter_never_receives_the_mutex {system : MutexSystem} (task :
   revert isCommitted cancelWon
   cases system.continuations handle <;> simp [committed, CancellableContinuation.State.cancelWon]
 
+/--
+Under `permitted`, once `cancellationWon` holds for a waiter, no concurrent step can overturn that decision.
+
+After any `Step`, the waiter either stays in `cancellationWon` or completes its `lockUnlessCancelled` call with `.threw .cancelled`.
+For a Swift caller, this guarantees that a canceled wait never silently acquires the mutex without the caller's knowledge.
+-/
 theorem cancellation_is_never_overturned {system next : MutexSystem} (reachable : Reachable system)
     (step : Step component permitted system next) (task : Nat)
     (won : cancellationWon system.continuations system.tasks task) :

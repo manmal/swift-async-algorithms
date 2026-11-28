@@ -1,26 +1,49 @@
 import Primitives.LockedStateMachine.Driver
 
+/-!
+# Locked State Machine Driver Theorems
+
+In this file, we prove component-independent laws for any `LockedStateMachine` driver execution.
+Every component built on `LockedStateMachine` (such as `AsyncMutex`) inherits these guarantees directly.
+
+Main laws:
+- In every reachable state, `system.rawResumes handle` equals `1` if the continuation for `handle` is settled, and `0` otherwise.
+- For any component and any client protocol `permitted`, the driver resumes the raw continuation of every handle at most once.
+-/
+
 namespace LockedStateMachine
 
 open CancellableContinuation (count)
 
 variable {State Event Output Failure Context : Type}
 
+/--
+We use this simp lemma to simplify a lookup at the exact index updated by `updateAt`.
+-/
 @[simp] theorem updateAt_same {Value : Type} (function : Nat → Value) (index : Nat) (value : Value) :
     updateAt function index value index = value := by
   simp [updateAt]
 
+/--
+We use this simp lemma to drop `updateAt` when you read an index different from the updated index.
+-/
 @[simp] theorem updateAt_other {Value : Type} (function : Nat → Value) (index other : Nat)
     (value : Value) (different : other ≠ index) :
     updateAt function index value other = function other := by
   simp [updateAt, different]
 
+/--
+We use this helper to connect `rawResumption` in the driver to `Action.resumesRaw` in `CancellableContinuation`.
+-/
 theorem rawResumption_isSome (action : CancellableContinuation.Action Nat Unit) :
     (rawResumption action).isSome = action.resumesRaw := by
   cases action <;> try rfl
   rename_i resumption
   cases resumption <;> rfl
 
+/--
+We use this step lemma to prove that `System.signal` preserves the invariant that `rawResumes` equals `count settled` for every handle.
+-/
 theorem signal_counts_raw_resumes (system : System State Event Output Failure Context) (handle : Nat)
     (event : CancellableContinuation.Event Nat Unit)
     (counted : ∀ other, system.rawResumes other = count (system.continuations other).settled) :
@@ -56,6 +79,9 @@ theorem signal_counts_raw_resumes (system : System State Event Output Failure Co
       omega
     · simp [updateAt_other _ _ _ _ same, counted]
 
+/--
+We use this helper to show that `System.settle` leaves both `rawResumes` and `continuations` unchanged.
+-/
 theorem settle_keeps_raw_resumes (system : System State Event Output Failure Context) (task : Nat)
     (action : CancellableContinuation.Action Nat Unit) (phase : Phase Event Context) :
     (system.settle task action phase).rawResumes = system.rawResumes ∧
@@ -63,6 +89,9 @@ theorem settle_keeps_raw_resumes (system : System State Event Output Failure Con
   unfold System.settle
   split <;> simp [System.setTask]
 
+/--
+In every reachable state of any locked state machine, `rawResumes handle` equals `count (continuations handle).settled`.
+-/
 theorem raw_resumes_count_settled_continuations
     {component : Component State Event Output Failure Context}
     {permitted : System State Event Output Failure Context → Nat → Event → Prop}
@@ -91,6 +120,11 @@ theorem raw_resumes_count_settled_continuations
       rw [(settle_keeps_raw_resumes _ _ _ _).1, (settle_keeps_raw_resumes _ _ _ _).2]
       exact signal_counts_raw_resumes _ _ _ counted
 
+/--
+In every reachable state of any locked state machine, the driver resumes the raw continuation of each handle at most once.
+
+This guarantee requires no assumption on the component state machine or client protocol because `CancellableContinuation` enforces single resumption itself.
+-/
 theorem raw_continuation_resumed_at_most_once_per_handle
     {component : Component State Event Output Failure Context}
     {permitted : System State Event Output Failure Context → Nat → Event → Prop}

@@ -12,6 +12,14 @@ def cancellableContinuation : ContinuationShell where
   core := "CancellableContinuationCore"
   cancellationError := call "CancellationError"
 
+def asyncMutexTryLock : LockedMethod :=
+  { attributes := ["discardableResult"], name := "tryLock", isAsync := false, returnsOutput := true,
+    failure := .impossible, event := .implicitMember "tryLock" }
+
+def asyncMutexUnlock : LockedMethod :=
+  { name := "unlock", isAsync := false, returnsOutput := false, failure := .impossible,
+    event := .implicitMember "unlock" }
+
 def asyncMutex : LockedShell where
   name := "AsyncMutex"
   core := "AsyncMutexCore"
@@ -23,10 +31,8 @@ def asyncMutex : LockedShell where
       event := call (.implicitMember "lock") [Argument.mk none (.literal (.boolean false))] },
     { name := "lockUnlessCancelled", isAsync := true, returnsOutput := false,
       failure := .converted (call "CancellationError"), event := call (.implicitMember "lock") [Argument.mk none (.literal (.boolean true))] },
-    { attributes := ["discardableResult"], name := "tryLock", isAsync := false, returnsOutput := true,
-      failure := .impossible, event := .implicitMember "tryLock" },
-    { name := "unlock", isAsync := false, returnsOutput := false, failure := .impossible,
-      event := .implicitMember "unlock" }
+    asyncMutexTryLock,
+    asyncMutexUnlock
   ]
   members := [
     .function

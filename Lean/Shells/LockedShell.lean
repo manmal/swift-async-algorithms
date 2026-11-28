@@ -63,13 +63,7 @@ def LockedShell.stop (shell : LockedShell) : Decl :=
     .enumCase "wait" [shell.handle, "Bool", .member "Core" "Context"]
   ]
 
-def LockedShell.advance (shell : LockedShell) : Decl :=
-  .function
-    { name := .function "advance", parameters := [{ label := some "_", name := "firstEvent", type := .member "Core" "Event" }],
-      result := some "Stop" }
-    (.lines [
-      .binding .varKeyword "event" none "firstEvent",
-      .whileStatement (.expression (.literal (.boolean true))) [
+def LockedShell.advanceLoopBody (shell : LockedShell) : List Stmt := [
         .binding .letKeyword "action" none (lockedTransition "Core"),
         .switchStatement "action" [
           caseLines [.enumCase "complete" [.valueBinding "output"]]
@@ -86,20 +80,32 @@ def LockedShell.advance (shell : LockedShell) : Decl :=
               ["handle", call (.member "handle" "resume") [labeled "returning" (.tuple [])], "context"])]
         ]
       ]
-    ])
 
-def LockedShell.synchronousRun (shell : LockedShell) : Decl :=
+def LockedShell.advanceBody (shell : LockedShell) : List Stmt := [
+  .binding .varKeyword "event" none "firstEvent",
+  .whileStatement (.expression (.literal (.boolean true))) shell.advanceLoopBody
+]
+
+def LockedShell.advance (shell : LockedShell) : Decl :=
   .function
-    { name := .function "run", parameters := [{ label := some "_", name := "event", type := .member "Core" "Event" }],
-      throws := .typed (.member "Core" "Failure"), result := some shell.output }
-    (.lines [
+    { name := .function "advance", parameters := [{ label := some "_", name := "firstEvent", type := .member "Core" "Event" }],
+      result := some "Stop" }
+    (.lines shell.advanceBody)
+
+def LockedShell.synchronousRunBody (shell : LockedShell) : List Stmt := [
       .switchStatement (call "advance" ["event"]) [
         caseLines [.enumCase "complete" [.valueBinding "output"]] [.returnStatement "output"],
         caseLines [.enumCase "fail" [.valueBinding "failure"]] [.throwStatement "failure"],
         caseLines [.enumCase "wait" [.wildcard, .wildcard, .wildcard]] [.expression (call "preconditionFailure"
           [Argument.mk none (.literal (.string (shell.name ++ " received a wait action outside of an asynchronous call.")))])]
       ]
-    ])
+    ]
+
+def LockedShell.synchronousRun (shell : LockedShell) : Decl :=
+  .function
+    { name := .function "run", parameters := [{ label := some "_", name := "event", type := .member "Core" "Event" }],
+      throws := .typed (.member "Core" "Failure"), result := some shell.output }
+    (.lines shell.synchronousRunBody)
 
 def LockedShell.waited (outcome : String) : Stmt :=
   .assignment "stop" (call "advance" [call (.implicitMember "waited") ["handle", Argument.mk none (.implicitMember outcome), "context"]])

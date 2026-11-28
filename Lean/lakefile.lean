@@ -10,7 +10,7 @@ package AsyncAlgorithmsLean where
 
 @[default_target]
 lean_lib AsyncAlgorithmsLean where
-  roots := #[`Coverage, `Swift, `Transpiler, `Shells, `Primitives, `Operators, `Derived, `Theorems, `Tests]
+  roots := #[`Coverage, `Swift, `Transpiler, `Shells, `Primitives, `Operators, `Derived, `Refinement, `Theorems, `Tests]
 
 lean_exe transpile where
   root := `Transpile

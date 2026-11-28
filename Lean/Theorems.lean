@@ -7,3 +7,4 @@ import Operators.AsyncSingleSequence.Theorems
 import Operators.AsyncPairwiseSequence.Theorems
 import Operators.UnwrapResultSequence.Theorems
 import Operators.AsyncMutex.Theorems
+import Refinement
